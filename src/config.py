@@ -47,6 +47,7 @@ class Config:
     opencnpj_dias_validade_cache: int
     opencnpj_max_workers: int
     ibge_base_url: str = "https://servicodados.ibge.gov.br/api/v1/localidades"
+    opencnpj_intervalo_minimo_segundos: int = 0
 
     def __post_init__(self) -> None:
         if self.tce_page_size <= 0:
@@ -57,6 +58,10 @@ class Config:
             raise ValueError("OPENCNPJ_DIAS_VALIDADE_CACHE deve ser maior que zero.")
         if self.opencnpj_max_workers <= 0:
             raise ValueError("OPENCNPJ_MAX_WORKERS deve ser maior que zero.")
+        if self.opencnpj_intervalo_minimo_segundos < 0:
+            raise ValueError(
+                "OPENCNPJ_INTERVALO_MINIMO_SEGUNDOS não pode ser negativo."
+            )
 
 
 @dataclass(frozen=True)
@@ -95,6 +100,11 @@ def carregar_config(exigir_banco: bool = True) -> Config:
         ),
         ibge_base_url=os.getenv(
             "IBGE_BASE_URL", "https://servicodados.ibge.gov.br/api/v1/localidades"
+        ),
+        opencnpj_intervalo_minimo_segundos=_parse_int(
+            "OPENCNPJ_INTERVALO_MINIMO_SEGUNDOS",
+            os.getenv("OPENCNPJ_INTERVALO_MINIMO_SEGUNDOS", "0"),
+            minimo=0,
         ),
         uf=os.getenv("UF_ALVO", "CE"),
         tce_page_size=_parse_int(

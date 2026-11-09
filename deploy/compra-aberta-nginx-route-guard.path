@@ -1,0 +1,9 @@
+[Unit]
+Description=Watch the Compra Aberta Nginx site for deployment overwrites
+
+[Path]
+PathChanged=/etc/nginx/sites-available/comprasabertas-app
+Unit=compra-aberta-nginx-route-guard.service
+
+[Install]
+WantedBy=multi-user.target

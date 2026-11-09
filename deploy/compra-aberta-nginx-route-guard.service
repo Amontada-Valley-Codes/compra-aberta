@@ -1,0 +1,7 @@
+[Unit]
+Description=Restore Compra Aberta data API route in Nginx
+After=nginx.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/ensure-compra-aberta-nginx-route

@@ -1,3 +1,4 @@
+from dataclasses import replace
 from unittest.mock import MagicMock, patch
 
 import requests
@@ -179,6 +180,28 @@ def test_opencnpj_retrata_429_e_sucesso(mock_get, _sleep):
     assert resultado.porte_empresa == "Microempresa (ME)"
     assert resultado.opcao_mei == "N"
     assert resultado.fonte_atualizada_em.isoformat() == "2026-04-14T19:56:00+00:00"
+    assert mock_get.call_count == 2
+
+
+@patch("src.clients.opencnpj_client.time.monotonic", side_effect=[100.0, 100.25])
+@patch("src.clients.opencnpj_client.time.sleep")
+@patch("src.clients.opencnpj_client.requests.get")
+def test_opencnpj_respeita_intervalo_minimo_entre_requisicoes(
+    mock_get, mock_sleep, _monotonic
+):
+    resposta = MagicMock(status_code=200)
+    resposta.json.return_value = {
+        "cnpj": "31748439000120",
+        "updated_at": "2026-04-14T19:56:00Z",
+    }
+    mock_get.return_value = resposta
+    config = replace(_config_teste(), opencnpj_intervalo_minimo_segundos=2)
+    client = OpenCNPJClient(config)
+
+    client.consultar("31748439000120")
+    client.consultar("31748439000120")
+
+    mock_sleep.assert_called_once_with(1.75)
     assert mock_get.call_count == 2
 
 

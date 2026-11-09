@@ -251,23 +251,37 @@ class ParticipacaoMeLocal(BaseModel):
     quantidade_itens_vencidos: int
 
 
+class PagamentoMeLocal(BaseModel):
+    codigo_municipio: str
+    municipio_consultado: str
+    codigo_natureza: str
+    nome_natureza: str | None = None
+    documento: str
+    empresa: str | None = None
+    categoria_porte: str
+    porte_codigo: str | None = None
+    municipio_empresa: str
+    uf_empresa: str | None = None
+    quantidade_pagamentos: int
+    valor_pago: str
+
+
 class ParticipacoesMeLocaisResumo(BaseModel):
-    total_licitacoes: int
-    licitacoes_com_me_local: int
-    percentual_licitacoes_com_me_local: float | None = None
-    total_participacoes: int
-    participacoes_me_locais: int
-    percentual_participacoes_me_locais: float | None = None
-    valor_total_vencido: str
-    valor_vencido_me_local: str
-    percentual_valor_vencido_me_local: float | None = None
-    itens_vencidos: int
-    itens_vencidos_me_locais: int
-    percentual_itens_vencidos_me_locais: float | None = None
+    total_fornecedores: int
+    fornecedores_me_locais: int
+    percentual_fornecedores_me_locais: float | None = None
+    total_pagamentos: int
+    pagamentos_me_locais: int
+    percentual_pagamentos_me_locais: float | None = None
+    total_controle: str
+    valor_pago_me_local: str
+    percentual_valor_pago_me_local: float | None = None
 
 
 class ParticipacoesMeLocaisResponse(Paginacao):
-    data: list[ParticipacaoMeLocal]
+    coleta_id: int
+    ano: int
+    data: list[PagamentoMeLocal]
     resumo: ParticipacoesMeLocaisResumo
 
 
@@ -675,106 +689,113 @@ def licitacoes_detalhadas(
 def participacoes_me_locais(
     codigo_municipio: str = Query(..., min_length=1, max_length=20),
     codigo_natureza: str | None = Query(default=None, min_length=2, max_length=2),
-    ano: int | None = Query(default=None, ge=2000, le=2100),
+    ano: int = Query(..., ge=2000, le=2100),
+    coleta_id: int | None = Query(default=None, ge=1),
     limit: int = Query(default=100, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
 ) -> dict[str, Any]:
-    """Retorna ME vencedoras cujo município cadastral é o consultado."""
+    """Pagamentos a fornecedores ME cujo município cadastral é o consultado."""
     _validar_codigo_natureza(codigo_natureza)
-    filtros = ["p.codigo_municipio = %s", _porte_microempresa_sql("e")]
-    valores: list[Any] = [codigo_municipio]
-    resumo_filtros = ["p.codigo_municipio = %s"]
-    resumo_valores: list[Any] = [codigo_municipio]
+    coleta = _coleta_pagamentos(codigo_municipio, ano, coleta_id)
+    filtro_natureza_categoria = " AND elemento_despesa = %s" if codigo_natureza else ""
+    filtro_natureza_fornecedor = " AND f.elemento_despesa = %s" if codigo_natureza else ""
+    valores_resumo: list[Any] = [coleta["coleta_id"]]
+    valores_resumo_fornecedores: list[Any] = [coleta["coleta_id"]]
+    valores_resumo_local: list[Any] = [coleta["coleta_id"], codigo_municipio]
     if codigo_natureza:
-        natureza_filtro = """
-            EXISTS (
-                SELECT 1
-                FROM compra_livre.fato_dotacao_licitacao d
-                WHERE d.codigo_municipio = p.codigo_municipio
-                  AND d.numero_licitacao = p.numero_licitacao
-                  AND d.codigo_natureza = %s
-            )
-        """
-        filtros.append(natureza_filtro)
-        valores.append(codigo_natureza)
-        resumo_filtros.append(natureza_filtro)
-        resumo_valores.append(codigo_natureza)
-    if ano:
-        filtros.append("EXTRACT(YEAR FROM p.data_realizacao_licitacao) = %s")
-        valores.append(ano)
-        resumo_filtros.append("EXTRACT(YEAR FROM p.data_realizacao_licitacao) = %s")
-        resumo_valores.append(ano)
-    valores.extend([limit, offset])
+        valores_resumo.append(codigo_natureza)
+        valores_resumo_fornecedores.append(codigo_natureza)
+        valores_resumo_local.append(codigo_natureza)
     rows = _linhas(
         f"""
-        SELECT p.codigo_municipio, m.nome AS municipio_consultado,
-               p.numero_licitacao, p.data_realizacao_licitacao,
-               p.cnpj, e.razao_social AS empresa, e.porte_empresa,
+        SELECT m.codigo_municipio, m.nome AS municipio_consultado,
+               f.elemento_despesa AS codigo_natureza, n.nome_natureza,
+               f.documento, COALESCE(f.nome_negociante, e.razao_social) AS empresa,
+               f.categoria_porte, f.porte_codigo,
                e.municipio_empresa, e.uf_empresa,
-               COALESCE(sl.endereco_negociante, NULL) AS endereco,
-               p.valor_total_vencido, p.quantidade_itens_vencidos
-        FROM compra_livre.fato_participacao_empresa p
+               f.quantidade_pagamentos,
+               ROUND(f.valor_pago, 2)::text AS valor_pago
+        FROM compra_livre.resumo_pagamento_fornecedor f
+        JOIN compra_livre.coleta_pagamentos c
+          ON c.id = f.coleta_id
         JOIN compra_livre.dim_municipio m
-          ON m.codigo_municipio = p.codigo_municipio
-        JOIN compra_livre.dim_empresa e ON e.cnpj = p.cnpj
-        LEFT JOIN LATERAL (
-            SELECT s.endereco_negociante
-            FROM compra_livre.stg_licitante s
-            WHERE s.codigo_municipio = p.codigo_municipio
-              AND s.numero_licitacao = p.numero_licitacao
-              AND s.numero_documento_negociante = p.cnpj
-            ORDER BY s.id DESC
-            LIMIT 1
-        ) sl ON TRUE
-        WHERE {' AND '.join(filtros)}
+          ON m.codigo_municipio = c.codigo_municipio
+        JOIN compra_livre.dim_empresa e ON e.cnpj = f.documento
+        LEFT JOIN compra_livre.dim_natureza_despesa n
+          ON n.codigo_natureza = f.elemento_despesa
+        WHERE f.coleta_id = %s
+          AND c.codigo_municipio = %s
+          AND f.categoria_porte = 'ME'
+          AND f.documento ~ '^[0-9]{{14}}$'
+          AND e.municipio_empresa IS NOT NULL
           AND LOWER(TRIM(e.municipio_empresa)) = LOWER(TRIM(m.nome))
-        ORDER BY p.data_realizacao_licitacao DESC NULLS LAST, p.id DESC
+          {filtro_natureza_fornecedor}
+        ORDER BY f.valor_pago DESC, f.elemento_despesa, f.documento
         LIMIT %s OFFSET %s
         """,
-        tuple(valores),
+        (*valores_resumo_local, limit, offset),
     )
     resumo_rows = _linhas(
         f"""
-        SELECT
-            COUNT(DISTINCT (p.codigo_municipio, p.numero_licitacao))
-                AS total_licitacoes,
-            COUNT(DISTINCT (p.codigo_municipio, p.numero_licitacao))
-                FILTER (WHERE {_porte_microempresa_sql("e")}
-                    AND LOWER(TRIM(e.municipio_empresa)) = LOWER(TRIM(m.nome)))
-                AS licitacoes_com_me_local,
-            COUNT(*) AS total_participacoes,
-            COUNT(*) FILTER (
-                WHERE {_porte_microempresa_sql("e")}
-                  AND LOWER(TRIM(e.municipio_empresa)) = LOWER(TRIM(m.nome))
-            ) AS participacoes_me_locais,
-            COALESCE(SUM(p.valor_total_vencido), 0) AS valor_total_vencido,
-            COALESCE(SUM(p.valor_total_vencido) FILTER (
-                WHERE {_porte_microempresa_sql("e")}
-                  AND LOWER(TRIM(e.municipio_empresa)) = LOWER(TRIM(m.nome))
-            ), 0) AS valor_vencido_me_local,
-            COALESCE(SUM(p.quantidade_itens_vencidos), 0) AS itens_vencidos,
-            COALESCE(SUM(p.quantidade_itens_vencidos) FILTER (
-                WHERE {_porte_microempresa_sql("e")}
-                  AND LOWER(TRIM(e.municipio_empresa)) = LOWER(TRIM(m.nome))
-            ), 0) AS itens_vencidos_me_locais
-        FROM compra_livre.fato_participacao_empresa p
-        JOIN compra_livre.dim_municipio m
-          ON m.codigo_municipio = p.codigo_municipio
-        JOIN compra_livre.dim_empresa e ON e.cnpj = p.cnpj
-        WHERE {' AND '.join(resumo_filtros)}
+        WITH pagamentos AS (
+            SELECT COALESCE(SUM(quantidade_pagamentos), 0) AS total_pagamentos,
+                   COALESCE(SUM(valor_pago), 0) AS total_controle
+            FROM compra_livre.resumo_pagamento_categoria
+            WHERE coleta_id = %s{filtro_natureza_categoria}
+        ),
+        fornecedores AS (
+            SELECT COUNT(DISTINCT documento) AS total_fornecedores
+            FROM compra_livre.resumo_pagamento_fornecedor f
+            WHERE coleta_id = %s{filtro_natureza_fornecedor}
+        ),
+        locais AS (
+            SELECT COUNT(DISTINCT f.documento) AS fornecedores_me_locais,
+                   COALESCE(SUM(f.quantidade_pagamentos), 0) AS pagamentos_me_locais,
+                   COALESCE(SUM(f.valor_pago), 0) AS valor_pago_me_local
+            FROM compra_livre.resumo_pagamento_fornecedor f
+            JOIN compra_livre.coleta_pagamentos c
+              ON c.id = f.coleta_id
+            JOIN compra_livre.dim_municipio m
+              ON m.codigo_municipio = c.codigo_municipio
+            JOIN compra_livre.dim_empresa e ON e.cnpj = f.documento
+            WHERE f.coleta_id = %s
+              AND c.codigo_municipio = %s
+              AND f.categoria_porte = 'ME'
+              AND f.documento ~ '^[0-9]{{14}}$'
+              AND e.municipio_empresa IS NOT NULL
+              AND LOWER(TRIM(e.municipio_empresa)) = LOWER(TRIM(m.nome))
+              {filtro_natureza_fornecedor}
+        )
+        SELECT fornecedores.total_fornecedores,
+               locais.fornecedores_me_locais,
+               pagamentos.total_pagamentos,
+               locais.pagamentos_me_locais,
+               ROUND(pagamentos.total_controle, 2)::text AS total_controle,
+               ROUND(locais.valor_pago_me_local, 2)::text AS valor_pago_me_local
+        FROM pagamentos CROSS JOIN fornecedores CROSS JOIN locais
         """,
-        tuple(resumo_valores),
+        (
+            *valores_resumo,
+            *valores_resumo_fornecedores,
+            *valores_resumo_local,
+        ),
     )
     resumo = resumo_rows[0]
     for total, numerator, percentage in (
-        ("total_licitacoes", "licitacoes_com_me_local", "percentual_licitacoes_com_me_local"),
-        ("total_participacoes", "participacoes_me_locais", "percentual_participacoes_me_locais"),
-        ("valor_total_vencido", "valor_vencido_me_local", "percentual_valor_vencido_me_local"),
-        ("itens_vencidos", "itens_vencidos_me_locais", "percentual_itens_vencidos_me_locais"),
+        ("total_fornecedores", "fornecedores_me_locais", "percentual_fornecedores_me_locais"),
+        ("total_pagamentos", "pagamentos_me_locais", "percentual_pagamentos_me_locais"),
+        ("total_controle", "valor_pago_me_local", "percentual_valor_pago_me_local"),
     ):
         total_value = float(resumo[total])
         resumo[percentage] = round(float(resumo[numerator]) / total_value * 100, 2) if total_value else None
-    return {"data": rows, "resumo": resumo, "limit": limit, "offset": offset}
+    return {
+        "coleta_id": coleta["coleta_id"],
+        "ano": ano,
+        "data": rows,
+        "resumo": resumo,
+        "limit": limit,
+        "offset": offset,
+    }
 
 
 @app.get(

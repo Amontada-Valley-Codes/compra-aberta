@@ -29,3 +29,11 @@ def test_carregar_config_sem_banco_permita_relatorio_offline(monkeypatch):
     config = carregar_config(exigir_banco=False)
 
     assert config.database_url == ""
+
+
+def test_carregar_config_rejeita_intervalo_opencnpj_negativo(monkeypatch):
+    monkeypatch.setenv("DATABASE_URL", "postgresql://localhost/test")
+    monkeypatch.setenv("OPENCNPJ_INTERVALO_MINIMO_SEGUNDOS", "-1")
+
+    with pytest.raises(ValueError, match="maior ou igual a 0"):
+        carregar_config()

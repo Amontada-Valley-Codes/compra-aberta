@@ -125,6 +125,9 @@ src/
     control.py, full_load.py, incremental.py, dotacoes.py, extract_common.py
     pncp.py                  histórico e incremental de contratações PNCP
     despesas_me.py           [pagamentos] orquestra os 12 passos do guia
+deploy/
+  compra-aberta-data.service     unidade systemd da API de produção
+  compra-aberta-data.nginx.conf  rota Nginx /api-dados/
 db/
   schema.sql                 DDL completo, comentado (inclui pagamentos e PNCP)
   dados_exemplo.sql          dados FICTÍCIOS para testar a API num banco vazio
@@ -147,12 +150,25 @@ pip install -r requirements.txt
 cp .env.example .env
 ```
 
-Edite `.env` e coloque a `DATABASE_URL` do seu projeto Supabase (Project
-Settings > Database > Connection string).
+Edite `.env` e coloque a `DATABASE_URL` do PostgreSQL onde o schema
+`compra_livre` foi aplicado. Em produção, a API usa o PostgreSQL 17 do servidor
+Amontada Valley; nunca copie credenciais para o repositório.
 
 ### Docker Compose (PostgreSQL local, API e cargas sob demanda)
 
-O Compose usa o volume existente `compra_livre_pgdata`; não remova esse volume.
+O Compose é destinado ao ambiente local: a API fica acessível somente em
+`http://localhost:8000`, sem expor a porta do serviço na rede.
+Em produção no servidor Amontada Valley, a API é executada pelo serviço
+`compra-aberta-data.service`, ligada a `127.0.0.1:8001` e publicada pelo Nginx
+em `https://comprasabertas.amontadavalley.com.br/api-dados/`.
+As definições implantadas estão em `deploy/`; o Nginx inclui o arquivo de rota
+dentro do server block já existente, sem tomar a porta 80 do próprio Nginx.
+Como o deploy do site principal recria esse server block, o servidor também
+instala um guard systemd: cada `systemctl reload nginx` valida/recoloca a rota,
+e uma unidade `.path` repara alterações no arquivo mesmo quando feitas por
+outro mecanismo. Os arquivos versionados desse guard ficam em `deploy/`.
+
+O Compose usa o volume externo `compra_livre_pgdata`; não remova esse volume.
 O arquivo `postgres-docker.env`, fora do repositório, deve conter
 `POSTGRES_PASSWORD` com a mesma senha usada na inicialização do container
 PostgreSQL e `APP_DATABASE_URL` no formato
@@ -161,25 +177,23 @@ Codifique caracteres especiais da senha conforme a codificação de URL. O `.env
 do projeto continua fornecendo as demais configurações da aplicação; o Compose
 sobrescreve `DATABASE_URL` para usar o host `postgres` dentro da rede Docker.
 
-Como o container atual foi criado com `docker run`, pare-o antes de transferir o
-volume para o Compose. Isso preserva o volume e o banco:
+Os comandos abaixo iniciam os serviços do Compose no ambiente local. Não os use
+para administrar os serviços de produção do servidor Amontada Valley:
+
+Confira primeiro se as portas/volume já estão em uso. Não pare nem remova um
+container PostgreSQL existente sem confirmar que ele é local e que os dados
+estão preservados no volume correto. Para iniciar o Compose local:
 
 ```powershell
-docker stop compra-livre-postgres
 Set-Location "C:\Users\olive\Downloads\compra-livre (1)\compra-livre"
 docker compose --env-file "$HOME\postgres-docker.env" up -d --build postgres api
 docker compose --env-file "$HOME\postgres-docker.env" ps
 ```
 
-Confirme que `postgres` está saudável. Depois, remova somente o container antigo
-(sem `-v`, que apagaria o volume) para ele não tentar reiniciar junto com o novo:
-
-```powershell
-docker rm compra-livre-postgres
-```
-
-Se a subida falhar antes disso, mantenha o container antigo e retome-o com
-`docker start compra-livre-postgres`. Teste a API em `http://localhost:8000`.
+Confirme que `postgres` está saudável. No servidor, teste a API em
+`https://comprasabertas.amontadavalley.com.br/api-dados/health` e acesse a
+documentação interativa em
+`https://comprasabertas.amontadavalley.com.br/api-dados/docs`.
 As cargas são executadas sob demanda, sem iniciar junto com a API. Exemplo:
 
 ```powershell
@@ -191,15 +205,16 @@ definir e validar o intervalo necessário para a plataforma.
 
 ## 6. Instalação do banco
 
-Rode o `db/schema.sql` no seu projeto Supabase (SQL Editor do painel, ou via
+Rode o `db/schema.sql` no PostgreSQL de destino (por exemplo, via
 `psql "$DATABASE_URL" -f db/schema.sql`). Ele cria o schema `compra_livre` e
 todas as tabelas. O script também aplica alterações compatíveis e idempotentes
-ao schema existente; rode-o novamente antes de atualizar o pipeline/API.
+ao schema existente; no servidor de produção, confirme o backup e a janela
+operacional antes de aplicar alterações ao banco.
 
-No SQL Editor do Supabase, crie a query pelo **+** (seção PRIVATE). Queries
-criadas na seção LOGS rodam em outro motor e dão erro ("Only singular query
-allowed"). Se o Supabase avisar sobre RLS, "Run and enable RLS" é seguro: a
-API conecta como dona das tabelas.
+Se o PostgreSQL de destino for Supabase, use o SQL Editor para executar o
+schema. Queries criadas na seção LOGS rodam em outro motor e dão erro ("Only
+singular query allowed"). Se o Supabase avisar sobre RLS, "Run and enable RLS"
+é seguro: a API conecta como dona das tabelas.
 
 **Banco vazio para testar a API?** `db/dados_exemplo.sql` insere licitações,
 itens, participações e empresas **fictícias** (todas com "EXEMPLO" no nome).
@@ -313,6 +328,11 @@ afetados e termina o enriquecimento do lote. Depois do período indicado pela
 API, execute novamente o comando; os CNPJs ainda não enriquecidos continuarão
 pendentes. Evite executar duas cargas simultâneas, pois isso aumenta o
 rate limit.
+
+Para controlar o ritmo das consultas, configure
+`OPENCNPJ_MAX_WORKERS=1` e `OPENCNPJ_INTERVALO_MINIMO_SEGUNDOS=2`: isso limita
+o enriquecimento a uma chamada por vez e aguarda pelo menos dois segundos
+entre inícios de requisição.
 
 ### Elegibilidade de microempresa
 
@@ -440,18 +460,24 @@ Instalação e execução local:
 
 ```powershell
 pip install -r requirements.txt
-uvicorn src.api:app --host 0.0.0.0 --port 8000
+uvicorn src.api:app --host 127.0.0.1 --port 8000
 ```
 
-Documentação interativa:
+No servidor Amontada Valley, a URL base pública é
+`https://comprasabertas.amontadavalley.com.br/api-dados/`. A rota `/health`
+confirma a conexão ao banco; a documentação interativa está em
+`https://comprasabertas.amontadavalley.com.br/api-dados/docs`.
+
+Documentação interativa local:
 
 ```text
 http://localhost:8000/docs
 ```
 
 Durante o desenvolvimento, CORS permite requisições GET de frontends em
-`localhost:3000` e `localhost:5173`. Em produção, altere essa lista para o
-domínio real do dashboard antes de publicar a API.
+`localhost:3000` e `localhost:5173`. O dashboard servido no mesmo domínio da
+API pode acessá-la pela mesma origem; se outro domínio precisar consumir a API
+diretamente no navegador, inclua-o explicitamente na configuração CORS.
 
 Endpoints principais:
 
@@ -509,13 +535,15 @@ Indicadores analíticos:
 - `/analytics/licitacoes-detalhadas` combina licitação, valor, ano, natureza,
   empresa vencedora, porte, CNPJ e endereço disponível no staging. Use
   `codigo_municipio`, `codigo_natureza` e `ano` como filtros.
-- `/analytics/participacoes-me-locais` exige `codigo_municipio` e retorna
-  microempresas vencedoras cujo município cadastral coincide com o município
-  consultado. Além da lista, `resumo` retorna os percentuais de licitações,
-  participações, valor vencido e itens vencidos de ME locais sobre os totais
-  do município. Aceita `codigo_natureza` para restringir a análise às
-  licitações daquela natureza. O endereço fica nulo quando não foi preservado
-  no staging.
+- `/analytics/participacoes-me-locais` exige `codigo_municipio` e `ano` e usa a
+  coleta de pagamentos concluída mais recente. Retorna pagamentos por natureza
+  e fornecedor classificado como ME pela própria coleta, quando o município
+  cadastral do fornecedor coincide com o município consultado. `resumo` mostra
+  fornecedores, quantidade de pagamentos e valor de controle frente aos
+  respectivos valores de ME local. Aceita `codigo_natureza`, `coleta_id`,
+  `limit` e `offset`. Os campos `valor_pago` substituem os antigos valores
+  vencidos de licitações; a resposta não contém contagens de licitações ou
+  itens.
 - `/analytics/participacoes-me-gerais` retorna todas as microempresas
   vencedoras em licitações do município, incluindo empresas de outros
   municípios, com os mesmos percentuais sobre o total filtrado. Aceita

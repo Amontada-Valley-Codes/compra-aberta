@@ -6,6 +6,7 @@ Cliente da API OpenCNPJ.
 
 from dataclasses import dataclass
 from datetime import datetime
+from threading import Lock
 import time
 
 import requests
@@ -39,6 +40,22 @@ class OpenCNPJClient:
 
     def __init__(self, config: Config):
         self._config = config
+        self._rate_limit_lock = Lock()
+        self._ultima_requisicao: float | None = None
+
+    def _aguardar_intervalo_minimo(self) -> None:
+        intervalo = self._config.opencnpj_intervalo_minimo_segundos
+        if intervalo == 0:
+            return
+
+        with self._rate_limit_lock:
+            agora = time.monotonic()
+            if self._ultima_requisicao is not None:
+                espera = intervalo - (agora - self._ultima_requisicao)
+                if espera > 0:
+                    time.sleep(espera)
+                    agora += espera
+            self._ultima_requisicao = agora
 
     def consultar(self, cnpj: str) -> DadosEmpresa:
         """
@@ -72,6 +89,7 @@ class OpenCNPJClient:
         for tentativa in range(1, self.MAX_TENTATIVAS + 1):
 
             try:
+                self._aguardar_intervalo_minimo()
                 resposta = requests.get(
                     url,
                     params={"datasets": "receita"},
