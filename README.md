@@ -498,6 +498,7 @@ GET /analytics/participacoes-me-locais
 GET /analytics/participacoes-me-gerais
 GET /analytics/pagamentos/resumo          (seção 15)
 GET /analytics/pagamentos/fornecedores    (seção 15)
+GET /analytics/pagamentos/outros-portes   (EPP e DEMAIS)
 ```
 
 O número da licitação pode conter "/" (ex.: `2111.01/2024 PE`). Codifique-o
@@ -721,6 +722,96 @@ GET /analytics/pagamentos/fornecedores?codigo_municipio=004&ano=2025&codigo_natu
 `resumo` devolve, por natureza, o total de controle, o valor de cada
 categoria de porte, o subtotal ME e a lista de pendências, além do período
 de pagamentos e da referência cadastral, para a tela deixar isso explícito.
+
+#### Pagamentos de EPP e DEMAIS
+
+```text
+GET /analytics/pagamentos/outros-portes
+```
+
+Consulta agregada independente das rotas ME. Parâmetros opcionais:
+
+| Parâmetro | Formato | Significado |
+|---|---|---|
+| `codigo_municipio` | código TCE-CE de 3 dígitos | Limita a um município; a resposta inclui também o código IBGE quando cadastrado. |
+| `data_inicio`, `data_fim` | `YYYY-MM-DD` | Limites inclusivos sobre `data_nota_pagamento`; a evolução é agrupada por mês. Informe ambos ou apenas um limite, se necessário. |
+| `categoria_porte` | `EPP` ou `DEMAIS` | Limita a uma das duas categorias; sem o filtro, retorna ambas. |
+
+Para consultar um ano, use `data_inicio=2025-01-01&data_fim=2025-12-31`; para um mês, informe o primeiro e o último dia daquele mês. Exemplo:
+
+```text
+GET /analytics/pagamentos/outros-portes?codigo_municipio=004&data_inicio=2025-01-01&data_fim=2025-12-31
+```
+
+A resposta agrega por porte, município e mês, retorna pagamentos contados separadamente dos fornecedores e mantém valores como strings decimais. Um período nulo na evolução representa pagamentos válidos sem data de pagamento; esses registros entram nos totais sem filtro de data e são excluídos quando um limite de data é usado. Exemplo de formato (valores ilustrativos, não uma extração live):
+
+```json
+{
+  "filtros": {
+    "codigo_municipio": "004",
+    "data_inicio": "2025-01-01",
+    "data_fim": "2025-12-31",
+    "categoria_porte": null
+  },
+  "resumo": [
+    {"categoria_porte": "EPP", "total_valor": "1000.0000", "quantidade_pagamentos": 8, "percentual_valor": 62.5},
+    {"categoria_porte": "DEMAIS", "total_valor": "600.0000", "quantidade_pagamentos": 3, "percentual_valor": 37.5}
+  ],
+  "municipios": [
+    {
+      "codigo_municipio": "004",
+      "codigo_ibge": "2300200",
+      "nome": "ACARAÚ",
+      "valores": {"EPP": "1000.0000", "DEMAIS": "600.0000"},
+      "quantidade_pagamentos": 11,
+      "quantidade_pagamentos_por_porte": {"EPP": 8, "DEMAIS": 3}
+    }
+  ],
+  "evolucao_temporal": [
+    {"periodo": "2025-01", "ano": 2025, "mes": 1, "categoria_porte": "EPP", "total_valor": "400.0000", "quantidade_pagamentos": 3},
+    {"periodo": "2025-01", "ano": 2025, "mes": 1, "categoria_porte": "DEMAIS", "total_valor": "200.0000", "quantidade_pagamentos": 1},
+    {"periodo": "2025-02", "ano": 2025, "mes": 2, "categoria_porte": "EPP", "total_valor": "600.0000", "quantidade_pagamentos": 5},
+    {"periodo": "2025-03", "ano": 2025, "mes": 3, "categoria_porte": "DEMAIS", "total_valor": "400.0000", "quantidade_pagamentos": 2}
+  ],
+  "total_valor": "1600.0000",
+  "quantidade_pagamentos": 11,
+  "fonte_classificacao": "compra_livre.cadastro_porte_fornecedor, na fonte e referência cadastral registradas por coleta",
+  "observacao": "Inclui somente CNPJs classificados com porte_codigo 03 (EPP) ou 05 (DEMAIS)..."
+}
+```
+
+O frontend pode consumir `resumo` para cartões/gráficos de distribuição, `municipios` para ranking/mapa e `evolucao_temporal` para série mensal; as contagens em cada estrutura são de notas de pagamento, não de empresas. Os valores por município e por mês reconciliam com os totais do resumo no mesmo filtro, incluindo-se a linha de data nula quando aplicável.
+
+#### Fonte, integridade e desempenho do endpoint
+
+A consulta usa `fato_pagamento_despesa` (valor e data), relaciona cada pagamento ao `fato_empenho_despesa` por todos os campos da chave do empenho, usa `dim_orgao_tce` para exigir órgão cadastrado e exclui os órgãos da Câmara gravados na coleta. A classificação é ligada por CNPJ completo, fonte e referência exatas da coleta em `cadastro_porte_fornecedor`; somente `porte_codigo` `03` e `05` com situação `classificado` são retornados. A dimensão `dim_municipio` fornece nome e código IBGE.
+
+Uma coleta concluída mais recente é selecionada por município e exercício, evitando somar execuções repetidas. A chave primária de `fato_pagamento_despesa` garante uma linha por nota e as chaves únicas das demais tabelas impedem multiplicação no relacionamento. Os pagamentos mantêm as regras da apuração: sete naturezas, não estornados, vinculados a empenho, órgão conhecido e valor presente. ME, CPF, documentos inválidos, porte não informado/desconhecido e empresas sem classificação ficam fora; nenhum deles é presumido como DEMAIS.
+
+Não é necessária view, materialized view ou migração. A agregação SQL usa os fatos já carregados e índices das chaves primárias para municipio/exercício e relacionamentos; para consultas amplas, sem município ou período, o custo é proporcional ao volume de fatos de pagamentos e empenhos analisados. Monitore o tempo de resposta à medida que a base crescer antes de adicionar índices ou materialização.
+
+Validação independente em PostgreSQL (para comparar com a resposta sem filtros de data):
+
+```sql
+WITH ultima_coleta AS (
+    SELECT DISTINCT ON (codigo_municipio, exercicio_orcamento)
+           id
+    FROM compra_livre.coleta_pagamentos
+    WHERE status IN ('concluido', 'concluido_com_pendencias')
+    ORDER BY codigo_municipio, exercicio_orcamento,
+             finalizado_em DESC NULLS LAST, id DESC
+)
+SELECT r.categoria_porte,
+       SUM(r.valor_pago) AS total_valor,
+       SUM(r.quantidade_pagamentos) AS quantidade_pagamentos
+FROM ultima_coleta c
+JOIN compra_livre.resumo_pagamento_categoria r ON r.coleta_id = c.id
+WHERE r.categoria_porte IN ('EPP', 'DEMAIS')
+GROUP BY r.categoria_porte
+ORDER BY r.categoria_porte;
+```
+
+Compare esses totais com `resumo` da API; compare também a soma das linhas por mês e município com os mesmos totais. A consulta real contra o banco depende de `DATABASE_URL`; sem essa configuração, a validação de integração não pode ser executada. Como a classificação cadastral é a atual disponível por referência da fonte, ela não comprova necessariamente o porte histórico na data do pagamento. Consultas sem CNPJ ou sem classificação não são incluídas nesse endpoint e podem reduzir a cobertura em relação ao universo de pagamentos.
 
 ### Atenção
 

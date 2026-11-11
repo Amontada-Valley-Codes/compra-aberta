@@ -16,6 +16,7 @@ from src.eligibility import (
     sql_empresa_fonte_confiavel,
     sql_empresa_me_elegivel,
 )
+from src.transform.naturezas import NATUREZAS_DESPESA
 
 app = FastAPI(
     title="Compra Aberta API",
@@ -1305,6 +1306,42 @@ class FornecedoresPagamentoResponse(Paginacao):
     data: list[FornecedorPagamento]
 
 
+class ResumoOutrosPortes(BaseModel):
+    categoria_porte: str
+    total_valor: str
+    quantidade_pagamentos: int
+    percentual_valor: float | None = None
+
+
+class MunicipioOutrosPortes(BaseModel):
+    codigo_municipio: str
+    codigo_ibge: str | None = None
+    nome: str | None = None
+    valores: dict[str, str]
+    quantidade_pagamentos: int
+    quantidade_pagamentos_por_porte: dict[str, int]
+
+
+class EvolucaoOutrosPortes(BaseModel):
+    periodo: str | None
+    ano: int | None = None
+    mes: int | None = None
+    categoria_porte: str
+    total_valor: str
+    quantidade_pagamentos: int
+
+
+class PagamentosOutrosPortesResponse(BaseModel):
+    filtros: dict[str, str | None]
+    resumo: list[ResumoOutrosPortes]
+    municipios: list[MunicipioOutrosPortes]
+    evolucao_temporal: list[EvolucaoOutrosPortes]
+    total_valor: str
+    quantidade_pagamentos: int
+    fonte_classificacao: str
+    observacao: str
+
+
 def _exercicio_de_ano(ano: int) -> str:
     return f"{ano:04d}00"
 
@@ -1476,6 +1513,221 @@ def pagamentos_fornecedores(
         tuple(valores),
     )
     return {"coleta_id": coleta["coleta_id"], "data": rows, "limit": limit, "offset": offset}
+
+
+@app.get(
+    "/analytics/pagamentos/outros-portes",
+    response_model=PagamentosOutrosPortesResponse,
+    tags=["pagamentos"],
+)
+def pagamentos_outros_portes(
+    codigo_municipio: str | None = Query(default=None, min_length=3, max_length=3),
+    data_inicio: date | None = Query(default=None),
+    data_fim: date | None = Query(default=None),
+    categoria_porte: str | None = Query(default=None, max_length=10),
+) -> dict[str, Any]:
+    """Agrega pagamentos classificados exclusivamente como EPP ou DEMAIS."""
+    _validar_periodo(data_inicio, data_fim)
+    categorias = ("EPP", "DEMAIS")
+    if categoria_porte is not None and categoria_porte not in categorias:
+        raise HTTPException(
+            status_code=400,
+            detail="categoria_porte deve ser EPP ou DEMAIS",
+        )
+
+    filtros = [
+        "p.estado_de_estornado = '0'",
+        "p.valor_nota_pagamento IS NOT NULL",
+        "e.tipo_documento = 'CNPJ'",
+        "e.elemento_despesa = ANY(%s)",
+        "p.codigo_orgao <> ALL(c.orgaos_excluidos)",
+        "cl.situacao_classificacao = 'classificado'",
+        "cl.porte_codigo IN ('03', '05')",
+    ]
+    parametros: list[Any] = [list(NATUREZAS_DESPESA)]
+    if codigo_municipio is not None:
+        filtros.append("p.codigo_municipio = %s")
+        parametros.append(codigo_municipio)
+    if data_inicio is not None:
+        filtros.append("p.data_nota_pagamento >= %s")
+        parametros.append(data_inicio)
+    if data_fim is not None:
+        filtros.append("p.data_nota_pagamento <= %s")
+        parametros.append(data_fim)
+    if categoria_porte is not None:
+        filtros.append("cl.porte_codigo = %s")
+        parametros.append("03" if categoria_porte == "EPP" else "05")
+
+    rows = _linhas(
+        f"""
+        WITH coletas AS (
+            SELECT DISTINCT ON (codigo_municipio, exercicio_orcamento)
+                   id, codigo_municipio, exercicio_orcamento,
+                   orgaos_excluidos, fonte_cadastral, referencia_base_cadastral
+            FROM compra_livre.coleta_pagamentos
+            WHERE status IN ('concluido', 'concluido_com_pendencias')
+            ORDER BY codigo_municipio, exercicio_orcamento,
+                     finalizado_em DESC NULLS LAST, id DESC
+        ),
+        pagamentos_classificados AS (
+            SELECT p.codigo_municipio,
+                   m.codigo_ibge,
+                   m.nome AS municipio,
+                   CASE cl.porte_codigo
+                       WHEN '03' THEN 'EPP'
+                       WHEN '05' THEN 'DEMAIS'
+                   END AS categoria_porte,
+                   date_trunc('month', p.data_nota_pagamento)::date AS mes,
+                   p.valor_nota_pagamento
+            FROM coletas c
+            JOIN compra_livre.fato_pagamento_despesa p
+              ON p.codigo_municipio = c.codigo_municipio
+             AND p.exercicio_orcamento = c.exercicio_orcamento
+            JOIN compra_livre.fato_empenho_despesa e
+              ON e.codigo_municipio = p.codigo_municipio
+             AND e.exercicio_orcamento = p.exercicio_orcamento
+             AND e.codigo_orgao = p.codigo_orgao
+             AND e.codigo_unidade_orcamentaria = p.codigo_unidade_orcamentaria
+             AND e.data_emissao_empenho = p.data_emissao_empenho
+             AND e.numero_empenho = p.numero_empenho
+            JOIN compra_livre.dim_orgao_tce o
+              ON o.codigo_municipio = p.codigo_municipio
+             AND o.exercicio_orcamento = p.exercicio_orcamento
+             AND o.codigo_orgao = p.codigo_orgao
+            JOIN compra_livre.cadastro_porte_fornecedor cl
+              ON cl.cnpj_completo = e.documento
+             AND cl.fonte_cadastral = c.fonte_cadastral
+             AND cl.referencia_base_cadastral = c.referencia_base_cadastral
+            LEFT JOIN compra_livre.dim_municipio m
+              ON m.codigo_municipio = p.codigo_municipio
+            WHERE {" AND ".join(filtros)}
+        )
+        SELECT codigo_municipio, codigo_ibge, municipio, categoria_porte,
+               CASE WHEN mes IS NULL THEN NULL
+                    ELSE to_char(mes, 'YYYY-MM') END AS periodo,
+               EXTRACT(YEAR FROM mes)::integer AS ano,
+               EXTRACT(MONTH FROM mes)::integer AS mes,
+               COUNT(*) AS quantidade_pagamentos,
+               SUM(valor_nota_pagamento)::text AS total_valor
+        FROM pagamentos_classificados
+        GROUP BY codigo_municipio, codigo_ibge, municipio, categoria_porte, mes
+        ORDER BY codigo_municipio, mes NULLS LAST, categoria_porte
+        """,
+        tuple(parametros),
+    )
+
+    por_categoria = {
+        categoria: {"valor": Decimal("0.0000"), "quantidade": 0}
+        for categoria in categorias
+    }
+    por_municipio: dict[str, dict[str, Any]] = {}
+    por_periodo: dict[tuple[str | None, str], dict[str, Any]] = {}
+
+    for row in rows:
+        categoria = row["categoria_porte"]
+        valor = Decimal(row["total_valor"])
+        quantidade = int(row["quantidade_pagamentos"])
+        resumo = por_categoria[categoria]
+        resumo["valor"] += valor
+        resumo["quantidade"] += quantidade
+
+        codigo = row["codigo_municipio"]
+        municipio = por_municipio.setdefault(
+            codigo,
+            {
+                "codigo_municipio": codigo,
+                "codigo_ibge": row["codigo_ibge"],
+                "nome": row["municipio"],
+                "valores": {item: Decimal("0.0000") for item in categorias},
+                "quantidades": {item: 0 for item in categorias},
+            },
+        )
+        municipio["valores"][categoria] += valor
+        municipio["quantidades"][categoria] += quantidade
+
+        periodo = row["periodo"]
+        evolucao = por_periodo.setdefault(
+            (periodo, categoria),
+            {"ano": row["ano"], "mes": row["mes"], "valor": Decimal("0.0000"), "quantidade": 0},
+        )
+        evolucao["valor"] += valor
+        evolucao["quantidade"] += quantidade
+
+    total_valor = sum(
+        (item["valor"] for item in por_categoria.values()), Decimal("0.0000")
+    )
+    total_quantidade = sum(item["quantidade"] for item in por_categoria.values())
+    resumo_response = []
+    for categoria, item in por_categoria.items():
+        resumo_response.append({
+            "categoria_porte": categoria,
+            "total_valor": format(item["valor"], "f"),
+            "quantidade_pagamentos": item["quantidade"],
+            "percentual_valor": (
+                round(float(item["valor"] / total_valor * 100), 2)
+                if total_valor else None
+            ),
+        })
+
+    municipios_response = []
+    for item in sorted(por_municipio.values(), key=lambda municipio: municipio["codigo_municipio"]):
+        municipios_response.append({
+            "codigo_municipio": item["codigo_municipio"],
+            "codigo_ibge": item["codigo_ibge"],
+            "nome": item["nome"],
+            "valores": {
+                categoria: format(item["valores"][categoria], "f")
+                for categoria in categorias
+            },
+            "quantidade_pagamentos": sum(item["quantidades"].values()),
+            "quantidade_pagamentos_por_porte": item["quantidades"],
+        })
+
+    evolucao_response = [
+        {
+            "periodo": periodo,
+            "ano": item["ano"],
+            "mes": item["mes"],
+            "categoria_porte": categoria,
+            "total_valor": format(item["valor"], "f"),
+            "quantidade_pagamentos": item["quantidade"],
+        }
+        for (periodo, categoria), item in sorted(
+            por_periodo.items(),
+            key=lambda entrada: (
+                entrada[0][0] is None,
+                entrada[0][0] or "",
+                entrada[0][1],
+            ),
+        )
+    ]
+
+    return {
+        "filtros": {
+            "codigo_municipio": codigo_municipio,
+            "data_inicio": data_inicio.isoformat() if data_inicio else None,
+            "data_fim": data_fim.isoformat() if data_fim else None,
+            "categoria_porte": categoria_porte,
+        },
+        "resumo": resumo_response,
+        "municipios": municipios_response,
+        "evolucao_temporal": evolucao_response,
+        "total_valor": format(total_valor, "f"),
+        "quantidade_pagamentos": total_quantidade,
+        "fonte_classificacao": (
+            "compra_livre.cadastro_porte_fornecedor, na fonte e referência "
+            "cadastral registradas por coleta"
+        ),
+        "observacao": (
+            "Inclui somente CNPJs classificados com porte_codigo 03 (EPP) ou "
+            "05 (DEMAIS), em pagamentos válidos das sete naturezas e das "
+            "coletas concluídas mais recentes por município/exercício. ME, "
+            "porte não informado, classificação ausente/desconhecida, CPF, "
+            "documento inválido, estornos e pagamentos sem empenho não são "
+            "incluídos. Períodos mensais sem data de pagamento são retornados "
+            "com periodo, ano e mes nulos quando não há filtro de data."
+        ),
+    }
 
 
 @app.get("/")
