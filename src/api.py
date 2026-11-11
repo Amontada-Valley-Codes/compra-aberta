@@ -1535,31 +1535,66 @@ def pagamentos_outros_portes(
             detail="categoria_porte deve ser EPP ou DEMAIS",
         )
 
-    filtros = [
-        "p.estado_de_estornado = '0'",
-        "p.valor_nota_pagamento IS NOT NULL",
-        "e.tipo_documento = 'CNPJ'",
-        "e.elemento_despesa = ANY(%s)",
-        "p.codigo_orgao <> ALL(c.orgaos_excluidos)",
-        "cl.situacao_classificacao = 'classificado'",
-        "cl.porte_codigo IN ('03', '05')",
-    ]
-    parametros: list[Any] = [list(NATUREZAS_DESPESA)]
-    if codigo_municipio is not None:
-        filtros.append("p.codigo_municipio = %s")
-        parametros.append(codigo_municipio)
-    if data_inicio is not None:
-        filtros.append("p.data_nota_pagamento >= %s")
-        parametros.append(data_inicio)
-    if data_fim is not None:
-        filtros.append("p.data_nota_pagamento <= %s")
-        parametros.append(data_fim)
-    if categoria_porte is not None:
-        filtros.append("cl.porte_codigo = %s")
-        parametros.append("03" if categoria_porte == "EPP" else "05")
-
-    rows = _linhas(
-        f"""
+    if data_inicio is None and data_fim is None:
+        filtros_resumo = ["f.categoria_porte IN ('EPP', 'DEMAIS')"]
+        parametros_resumo: list[Any] = []
+        if codigo_municipio is not None:
+            filtros_resumo.append("c.codigo_municipio = %s")
+            parametros_resumo.append(codigo_municipio)
+        if categoria_porte is not None:
+            filtros_resumo.append("f.categoria_porte = %s")
+            parametros_resumo.append(categoria_porte)
+        rows = _linhas(
+            f"""
+            WITH coletas AS (
+                SELECT DISTINCT ON (codigo_municipio, exercicio_orcamento)
+                       id, codigo_municipio
+                FROM compra_livre.coleta_pagamentos
+                WHERE status IN ('concluido', 'concluido_com_pendencias')
+                ORDER BY codigo_municipio, exercicio_orcamento,
+                         finalizado_em DESC NULLS LAST, id DESC
+            )
+            SELECT c.codigo_municipio, m.codigo_ibge, m.nome AS municipio,
+                   f.categoria_porte, NULL::text AS periodo,
+                   NULL::integer AS ano, NULL::integer AS mes,
+                   SUM(f.quantidade_pagamentos)::bigint AS quantidade_pagamentos,
+                   SUM(f.valor_pago)::text AS total_valor
+            FROM coletas c
+            JOIN compra_livre.resumo_pagamento_fornecedor f
+              ON f.coleta_id = c.id
+            LEFT JOIN compra_livre.dim_municipio m
+              ON m.codigo_municipio = c.codigo_municipio
+            WHERE {" AND ".join(filtros_resumo)}
+            GROUP BY c.codigo_municipio, m.codigo_ibge, m.nome, f.categoria_porte
+            ORDER BY c.codigo_municipio, f.categoria_porte
+            """,
+            tuple(parametros_resumo),
+        )
+    else:
+        filtros = [
+            "p.estado_de_estornado = '0'",
+            "p.valor_nota_pagamento IS NOT NULL",
+            "e.tipo_documento = 'CNPJ'",
+            "e.elemento_despesa = ANY(%s)",
+            "p.codigo_orgao <> ALL(c.orgaos_excluidos)",
+            "cl.situacao_classificacao = 'classificado'",
+            "cl.porte_codigo IN ('03', '05')",
+        ]
+        parametros: list[Any] = [list(NATUREZAS_DESPESA)]
+        if codigo_municipio is not None:
+            filtros.append("p.codigo_municipio = %s")
+            parametros.append(codigo_municipio)
+        if data_inicio is not None:
+            filtros.append("p.data_nota_pagamento >= %s")
+            parametros.append(data_inicio)
+        if data_fim is not None:
+            filtros.append("p.data_nota_pagamento <= %s")
+            parametros.append(data_fim)
+        if categoria_porte is not None:
+            filtros.append("cl.porte_codigo = %s")
+            parametros.append("03" if categoria_porte == "EPP" else "05")
+        rows = _linhas(
+            f"""
         WITH coletas AS (
             SELECT DISTINCT ON (codigo_municipio, exercicio_orcamento)
                    id, codigo_municipio, exercicio_orcamento,
@@ -1613,8 +1648,8 @@ def pagamentos_outros_portes(
         GROUP BY codigo_municipio, codigo_ibge, municipio, categoria_porte, mes
         ORDER BY codigo_municipio, mes NULLS LAST, categoria_porte
         """,
-        tuple(parametros),
-    )
+            tuple(parametros),
+        )
 
     por_categoria = {
         categoria: {"valor": Decimal("0.0000"), "quantidade": 0}
@@ -1646,6 +1681,8 @@ def pagamentos_outros_portes(
         municipio["quantidades"][categoria] += quantidade
 
         periodo = row["periodo"]
+        if periodo is None:
+            continue
         evolucao = por_periodo.setdefault(
             (periodo, categoria),
             {"ano": row["ano"], "mes": row["mes"], "valor": Decimal("0.0000"), "quantidade": 0},
@@ -1724,8 +1761,10 @@ def pagamentos_outros_portes(
             "coletas concluídas mais recentes por município/exercício. ME, "
             "porte não informado, classificação ausente/desconhecida, CPF, "
             "documento inválido, estornos e pagamentos sem empenho não são "
-            "incluídos. Períodos mensais sem data de pagamento são retornados "
-            "com periodo, ano e mes nulos quando não há filtro de data."
+            "incluídos. Sem filtro de data, os valores e as contagens vêm dos "
+            "resumos persistidos por coleta e a evolução_temporal fica vazia; "
+            "informe data_inicio ou data_fim para consultar os fatos e obter "
+            "a evolução mensal."
         ),
     }
 

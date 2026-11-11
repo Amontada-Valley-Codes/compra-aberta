@@ -8,31 +8,9 @@ from src import api
 from src.transform.naturezas import NATUREZAS_DESPESA
 
 
-def test_pagamentos_outros_portes_agrega_por_categoria_municipio_e_mes(monkeypatch):
+def test_pagamentos_outros_portes_sem_datas_usa_resumos_persistidos(monkeypatch):
     consultas = []
     monkeypatch.setattr(api, "_linhas", lambda sql, params: consultas.append((sql, params)) or [
-        {
-            "codigo_municipio": "004",
-            "codigo_ibge": "2300200",
-            "municipio": "ACARAU",
-            "categoria_porte": "EPP",
-            "periodo": "2025-01",
-            "ano": 2025,
-            "mes": 1,
-            "quantidade_pagamentos": 2,
-            "total_valor": "100.1234",
-        },
-        {
-            "codigo_municipio": "004",
-            "codigo_ibge": "2300200",
-            "municipio": "ACARAU",
-            "categoria_porte": "DEMAIS",
-            "periodo": "2025-01",
-            "ano": 2025,
-            "mes": 1,
-            "quantidade_pagamentos": 1,
-            "total_valor": "50.0000",
-        },
         {
             "codigo_municipio": "004",
             "codigo_ibge": "2300200",
@@ -41,17 +19,28 @@ def test_pagamentos_outros_portes_agrega_por_categoria_municipio_e_mes(monkeypat
             "periodo": None,
             "ano": None,
             "mes": None,
+            "quantidade_pagamentos": 3,
+            "total_valor": "110.3734",
+        },
+        {
+            "codigo_municipio": "004",
+            "codigo_ibge": "2300200",
+            "municipio": "ACARAU",
+            "categoria_porte": "DEMAIS",
+            "periodo": None,
+            "ano": None,
+            "mes": None,
             "quantidade_pagamentos": 1,
-            "total_valor": "10.2500",
+            "total_valor": "50.0000",
         },
         {
             "codigo_municipio": "005",
             "codigo_ibge": "2300309",
             "municipio": "ACOPIARA",
             "categoria_porte": "DEMAIS",
-            "periodo": "2025-02",
-            "ano": 2025,
-            "mes": 2,
+            "periodo": None,
+            "ano": None,
+            "mes": None,
             "quantidade_pagamentos": 1,
             "total_valor": "39.6266",
         },
@@ -66,17 +55,11 @@ def test_pagamentos_outros_portes_agrega_por_categoria_municipio_e_mes(monkeypat
 
     sql, parametros = consultas[0]
     assert "DISTINCT ON (codigo_municipio, exercicio_orcamento)" in sql
-    assert "JOIN compra_livre.fato_pagamento_despesa" in sql
-    assert "JOIN compra_livre.fato_empenho_despesa" in sql
-    assert "JOIN compra_livre.dim_orgao_tce" in sql
-    assert "JOIN compra_livre.cadastro_porte_fornecedor" in sql
-    assert "cl.fonte_cadastral = c.fonte_cadastral" in sql
-    assert "cl.referencia_base_cadastral = c.referencia_base_cadastral" in sql
-    assert "e.data_emissao_empenho = p.data_emissao_empenho" in sql
-    assert "p.estado_de_estornado = '0'" in sql
-    assert "p.codigo_orgao <> ALL(c.orgaos_excluidos)" in sql
-    assert "cl.porte_codigo IN ('03', '05')" in sql
-    assert parametros == (list(NATUREZAS_DESPESA),)
+    assert "JOIN compra_livre.resumo_pagamento_fornecedor" in sql
+    assert "SUM(f.quantidade_pagamentos)" in sql
+    assert "SUM(f.valor_pago)" in sql
+    assert "JOIN compra_livre.fato_pagamento_despesa" not in sql
+    assert parametros == ()
 
     assert resultado["resumo"] == [
         {
@@ -99,8 +82,9 @@ def test_pagamentos_outros_portes_agrega_por_categoria_municipio_e_mes(monkeypat
         "DEMAIS": "50.0000",
     }
     assert resultado["municipios"][0]["quantidade_pagamentos"] == 4
-    assert resultado["evolucao_temporal"][-1]["periodo"] is None
+    assert resultado["evolucao_temporal"] == []
     assert resultado["filtros"]["categoria_porte"] is None
+    assert "evolução_temporal fica vazia" in resultado["observacao"]
     for resumo in resultado["resumo"]:
         categoria = resumo["categoria_porte"]
         assert sum(
@@ -108,17 +92,8 @@ def test_pagamentos_outros_portes_agrega_por_categoria_municipio_e_mes(monkeypat
             Decimal("0"),
         ) == Decimal(resumo["total_valor"])
         assert sum(
-            (Decimal(item["total_valor"]) for item in resultado["evolucao_temporal"]
-             if item["categoria_porte"] == categoria),
-            Decimal("0"),
-        ) == Decimal(resumo["total_valor"])
-        assert sum(
             municipio["quantidade_pagamentos_por_porte"][categoria]
             for municipio in resultado["municipios"]
-        ) == resumo["quantidade_pagamentos"]
-        assert sum(
-            item["quantidade_pagamentos"] for item in resultado["evolucao_temporal"]
-            if item["categoria_porte"] == categoria
         ) == resumo["quantidade_pagamentos"]
 
 
@@ -138,6 +113,14 @@ def test_pagamentos_outros_portes_aplica_filtros_de_municipio_periodo_e_porte(mo
     assert "p.data_nota_pagamento >= %s" in sql
     assert "p.data_nota_pagamento <= %s" in sql
     assert "cl.porte_codigo = %s" in sql
+    assert "JOIN compra_livre.fato_pagamento_despesa" in sql
+    assert "JOIN compra_livre.fato_empenho_despesa" in sql
+    assert "JOIN compra_livre.dim_orgao_tce" in sql
+    assert "JOIN compra_livre.cadastro_porte_fornecedor" in sql
+    assert "cl.fonte_cadastral = c.fonte_cadastral" in sql
+    assert "cl.referencia_base_cadastral = c.referencia_base_cadastral" in sql
+    assert "p.estado_de_estornado = '0'" in sql
+    assert "p.codigo_orgao <> ALL(c.orgaos_excluidos)" in sql
     assert parametros == (
         list(NATUREZAS_DESPESA),
         "004",
@@ -145,6 +128,24 @@ def test_pagamentos_outros_portes_aplica_filtros_de_municipio_periodo_e_porte(mo
         date(2025, 12, 31),
         "03",
     )
+
+
+def test_pagamentos_outros_portes_sem_datas_filtra_resumo_por_municipio_e_porte(monkeypatch):
+    consultas = []
+    monkeypatch.setattr(api, "_linhas", lambda sql, params: consultas.append((sql, params)) or [])
+
+    api.pagamentos_outros_portes(
+        codigo_municipio="004",
+        data_inicio=None,
+        data_fim=None,
+        categoria_porte="DEMAIS",
+    )
+
+    sql, parametros = consultas[0]
+    assert "JOIN compra_livre.resumo_pagamento_fornecedor" in sql
+    assert "c.codigo_municipio = %s" in sql
+    assert "f.categoria_porte = %s" in sql
+    assert parametros == ("004", "DEMAIS")
 
 
 @pytest.mark.parametrize(

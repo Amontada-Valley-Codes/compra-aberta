@@ -734,7 +734,7 @@ Consulta agregada independente das rotas ME. Parâmetros opcionais:
 | Parâmetro | Formato | Significado |
 |---|---|---|
 | `codigo_municipio` | código TCE-CE de 3 dígitos | Limita a um município; a resposta inclui também o código IBGE quando cadastrado. |
-| `data_inicio`, `data_fim` | `YYYY-MM-DD` | Limites inclusivos sobre `data_nota_pagamento`; a evolução é agrupada por mês. Informe ambos ou apenas um limite, se necessário. |
+| `data_inicio`, `data_fim` | `YYYY-MM-DD` | Limites inclusivos sobre `data_nota_pagamento`; ativa a evolução mensal. Informe ambos ou apenas um limite, se necessário. |
 | `categoria_porte` | `EPP` ou `DEMAIS` | Limita a uma das duas categorias; sem o filtro, retorna ambas. |
 
 Para consultar um ano, use `data_inicio=2025-01-01&data_fim=2025-12-31`; para um mês, informe o primeiro e o último dia daquele mês. Exemplo:
@@ -743,7 +743,7 @@ Para consultar um ano, use `data_inicio=2025-01-01&data_fim=2025-12-31`; para um
 GET /analytics/pagamentos/outros-portes?codigo_municipio=004&data_inicio=2025-01-01&data_fim=2025-12-31
 ```
 
-A resposta agrega por porte, município e mês, retorna pagamentos contados separadamente dos fornecedores e mantém valores como strings decimais. Um período nulo na evolução representa pagamentos válidos sem data de pagamento; esses registros entram nos totais sem filtro de data e são excluídos quando um limite de data é usado. Exemplo de formato (valores ilustrativos, não uma extração live):
+Sem filtros de data, a API retorna totais por porte e município usando os resumos já persistidos e deixa `evolucao_temporal` vazia. Isso evita varrer milhões de notas quando o consumidor pede o panorama geral; município e porte ainda podem ser filtrados nessa consulta. Para obter a evolução temporal, informe `data_inicio` e/ou `data_fim`; nesse caso a API consulta os fatos e agrupa os pagamentos por mês. Pagamentos sem data não pertencem a nenhum período com data delimitado. Valores são strings decimais, e contagens representam pagamentos, não fornecedores. Exemplo de formato com período (valores ilustrativos, não uma extração live):
 
 ```json
 {
@@ -780,15 +780,15 @@ A resposta agrega por porte, município e mês, retorna pagamentos contados sepa
 }
 ```
 
-O frontend pode consumir `resumo` para cartões/gráficos de distribuição, `municipios` para ranking/mapa e `evolucao_temporal` para série mensal; as contagens em cada estrutura são de notas de pagamento, não de empresas. Os valores por município e por mês reconciliam com os totais do resumo no mesmo filtro, incluindo-se a linha de data nula quando aplicável.
+O frontend pode consumir `resumo` para cartões/gráficos de distribuição e `municipios` para ranking/mapa mesmo sem filtros. Para gráfico mensal, envie ao menos um limite de data e consuma `evolucao_temporal`. Os valores por município reconciliam com o resumo; com filtro de data, os valores mensais também reconciliam com os totais do mesmo período.
 
 #### Fonte, integridade e desempenho do endpoint
 
-A consulta usa `fato_pagamento_despesa` (valor e data), relaciona cada pagamento ao `fato_empenho_despesa` por todos os campos da chave do empenho, usa `dim_orgao_tce` para exigir órgão cadastrado e exclui os órgãos da Câmara gravados na coleta. A classificação é ligada por CNPJ completo, fonte e referência exatas da coleta em `cadastro_porte_fornecedor`; somente `porte_codigo` `03` e `05` com situação `classificado` são retornados. A dimensão `dim_municipio` fornece nome e código IBGE.
+A consulta sem datas usa `resumo_pagamento_fornecedor`, selecionando a coleta concluída mais recente por município/exercício e somando somente as categorias `EPP` e `DEMAIS`; o resumo foi calculado durante a apuração e já guarda quantidade e valor por fornecedor, natureza e categoria. Quando há filtro de data, a consulta usa `fato_pagamento_despesa` (valor e data), relaciona cada pagamento ao `fato_empenho_despesa` pela chave completa do empenho, exige órgão cadastrado em `dim_orgao_tce` e exclui os órgãos da Câmara registrados na coleta. A classificação é ligada por CNPJ completo, fonte e referência exatas da coleta em `cadastro_porte_fornecedor`; somente `porte_codigo` `03` e `05` com situação `classificado` são retornados. `dim_municipio` fornece nome e código IBGE.
 
 Uma coleta concluída mais recente é selecionada por município e exercício, evitando somar execuções repetidas. A chave primária de `fato_pagamento_despesa` garante uma linha por nota e as chaves únicas das demais tabelas impedem multiplicação no relacionamento. Os pagamentos mantêm as regras da apuração: sete naturezas, não estornados, vinculados a empenho, órgão conhecido e valor presente. ME, CPF, documentos inválidos, porte não informado/desconhecido e empresas sem classificação ficam fora; nenhum deles é presumido como DEMAIS.
 
-Não é necessária view, materialized view ou migração. A agregação SQL usa os fatos já carregados e índices das chaves primárias para municipio/exercício e relacionamentos; para consultas amplas, sem município ou período, o custo é proporcional ao volume de fatos de pagamentos e empenhos analisados. Monitore o tempo de resposta à medida que a base crescer antes de adicionar índices ou materialização.
+Não é necessária view, materialized view ou migração. O caminho sem data evita o scan dos fatos e usa os resumos por coleta; o caminho temporal continua proporcional ao volume de fatos de pagamento e empenho coberto pelo período. Monitore o tempo de resposta dos períodos extensos à medida que a base crescer.
 
 Validação independente em PostgreSQL (para comparar com a resposta sem filtros de data):
 
