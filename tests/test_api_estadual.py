@@ -286,9 +286,11 @@ def test_evolucao_municipal_preserva_denominador_estadual_com_filtro(monkeypatch
     assert resposta.json()["data"][0]["participacao_estadual_percentual"] == 0.25
     sql, parametros = consultas[1]
     assert "WHERE posicao = 1" in sql
+    assert "municipio_metricas AS" in sql
+    assert "SUM(total_pago) OVER (" in sql
     assert "WHERE (%s::text IS NULL OR codigo_municipio = %s)" in sql
     assert sql.index("WHERE (%s::text IS NULL OR codigo_municipio = %s)") > sql.index(
-        "FROM evolucao"
+        "FROM municipio_metricas"
     )
     assert parametros == (2025, 2025, "30", "30", "004", "004", 250, 0)
 

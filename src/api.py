@@ -2735,24 +2735,34 @@ def evolucao_municipios(
                        PARTITION BY s.codigo_municipio ORDER BY s.ano_orcamento
                    ) AS total_ano_anterior
             FROM serie s
+        ),
+        municipio_metricas AS (
+            SELECT ano_orcamento, codigo_municipio, municipio,
+                   total_pago, quantidade_pagamentos, quantidade_empresas,
+                   ROUND(
+                       total_pago /
+                           NULLIF(SUM(total_pago) OVER (
+                               PARTITION BY ano_orcamento
+                           ), 0) * 100,
+                       2
+                   ) AS participacao_estadual_percentual,
+                   CASE WHEN ano_anterior = ano_orcamento - 1
+                        THEN (total_pago - total_ano_anterior)::text END
+                       AS variacao_absoluta,
+                   CASE WHEN ano_anterior = ano_orcamento - 1
+                              AND total_ano_anterior <> 0
+                        THEN ROUND(
+                            (total_pago - total_ano_anterior) /
+                            total_ano_anterior * 100, 2
+                        ) END AS variacao_percentual
+            FROM evolucao
         )
         SELECT ano_orcamento, codigo_municipio, municipio,
                total_pago::text AS total_pago, quantidade_pagamentos,
                quantidade_empresas,
-               ROUND(
-                   total_pago / NULLIF(SUM(total_pago) OVER (PARTITION BY ano_orcamento), 0) * 100,
-                   2
-               ) AS participacao_estadual_percentual,
-               CASE WHEN ano_anterior = ano_orcamento - 1
-                    THEN (total_pago - total_ano_anterior)::text END
-                   AS variacao_absoluta,
-               CASE WHEN ano_anterior = ano_orcamento - 1
-                          AND total_ano_anterior <> 0
-                    THEN ROUND(
-                        (total_pago - total_ano_anterior) /
-                        total_ano_anterior * 100, 2
-                    ) END AS variacao_percentual
-        FROM evolucao
+               participacao_estadual_percentual, variacao_absoluta,
+               variacao_percentual
+        FROM municipio_metricas
         WHERE (%s::text IS NULL OR codigo_municipio = %s)
         ORDER BY ano_orcamento, total_pago DESC, codigo_municipio
         LIMIT %s OFFSET %s
