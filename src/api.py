@@ -1837,8 +1837,14 @@ class MunicipioRankingItem(BaseModel):
     participacao_estadual_percentual: float | None = None
 
 
-class EvolucaoMunicipioItem(MunicipioRankingItem):
+class EvolucaoMunicipioItem(BaseModel):
     ano_orcamento: int
+    codigo_municipio: str
+    municipio: str | None = None
+    total_pago: str
+    quantidade_pagamentos: int
+    quantidade_empresas: int
+    participacao_estadual_percentual: float | None = None
     variacao_absoluta: str | None = None
     variacao_percentual: float | None = None
 
@@ -2572,8 +2578,10 @@ def ranking_municipios_estadual(
             FROM totais_municipio t
             LEFT JOIN compra_livre.dim_municipio d
               ON d.codigo_municipio = t.codigo_municipio
-            LEFT JOIN empresas_municipio e USING (codigo_municipio)
-            LEFT JOIN localizacao_municipio l USING (codigo_municipio)
+            LEFT JOIN empresas_municipio e
+              ON e.codigo_municipio = t.codigo_municipio
+            LEFT JOIN localizacao_municipio l
+              ON l.codigo_municipio = t.codigo_municipio
         )
         SELECT m.codigo_municipio, m.municipio, m.total_pago::text AS total_pago,
                m.quantidade_pagamentos, m.quantidade_empresas,

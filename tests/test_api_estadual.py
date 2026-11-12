@@ -163,6 +163,52 @@ def test_mensal_usa_notas_nao_estornadas_e_natureza_do_empenho(monkeypatch):
     assert parametros[2] == "39"
 
 
+def test_ranking_municipal_join_nao_usa_coluna_ambigua(monkeypatch):
+    consultas = []
+
+    def linhas(sql, parametros):
+        consultas.append((sql, parametros))
+        if "janelas_referencia_pagamentos" in sql:
+            return [_cobertura()]
+        return []
+
+    monkeypatch.setattr(api, "_linhas", linhas)
+    resposta = TestClient(api.app).get(
+        "/api/v1/estadual/municipios", params={"ano": 2025, "limit": 1}
+    )
+
+    assert resposta.status_code == 200
+    sql = consultas[1][0]
+    assert "LEFT JOIN empresas_municipio e\n              ON e.codigo_municipio = t.codigo_municipio" in sql
+    assert "LEFT JOIN localizacao_municipio l\n              ON l.codigo_municipio = t.codigo_municipio" in sql
+
+
+def test_evolucao_municipal_nao_exige_campos_de_localizacao(monkeypatch):
+    def linhas(sql, parametros):
+        if "janelas_referencia_pagamentos" in sql:
+            return [_cobertura()]
+        return [{
+            "ano_orcamento": 2025,
+            "codigo_municipio": "004",
+            "municipio": "ACARAU",
+            "total_pago": "10.0000",
+            "quantidade_pagamentos": 2,
+            "quantidade_empresas": 1,
+            "participacao_estadual_percentual": 1.0,
+            "variacao_absoluta": None,
+            "variacao_percentual": None,
+        }]
+
+    monkeypatch.setattr(api, "_linhas", linhas)
+    resposta = TestClient(api.app).get(
+        "/api/v1/estadual/municipios/evolucao",
+        params={"ano_inicio": 2025, "ano_fim": 2025},
+    )
+
+    assert resposta.status_code == 200
+    assert resposta.json()["data"][0]["codigo_municipio"] == "004"
+
+
 def test_rejeita_filtros_de_ano_conflitantes_sem_consultar_banco(monkeypatch):
     monkeypatch.setattr(
         api,
