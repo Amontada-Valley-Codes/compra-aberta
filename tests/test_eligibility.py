@@ -16,9 +16,12 @@ CNPJ_VALIDO = "31748439000120"
     ("porte", "opcao_mei", "esperado"),
     [
         ("Microempresa (ME)", "N", "ME"),
+        ("MICROEMPRESA", "N", "ME"),
         ("ME", "N", "ME"),
         ("Microempresa (ME)", "S", "MEI"),
+        ("Microempresa (ME)", "sim", "MEI"),
         ("Empresa de Pequeno Porte (EPP)", "N", "EPP"),
+        ("empresa de pequeno porte", "N", "EPP"),
         ("Demais", "N", "OUTRO"),
         ("Não informado", "", "DESCONHECIDO"),
         (None, None, "DESCONHECIDO"),
@@ -49,6 +52,21 @@ def _elegivel(**sobrescreve):
 
 def test_me_com_consulta_confiavel_e_atual_elegivel():
     assert _elegivel() is True
+
+
+def test_cnpj_none_nao_e_valido_e_empresa_nao_elegivel():
+    assert classificar_porte("MICROEMPRESA", "N") == "ME"
+    assert empresa_me_confirmada(
+        cnpj=None,
+        porte="MICROEMPRESA",
+        opcao_mei="N",
+        encontrado=True,
+        enriquecido=True,
+        consultado_em=AGORA - timedelta(days=1),
+        fonte_atualizada_em=AGORA - timedelta(days=30),
+        dias_validade_cache=30,
+        agora=AGORA,
+    ) is False
 
 
 @pytest.mark.parametrize(

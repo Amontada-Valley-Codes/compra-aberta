@@ -2,11 +2,11 @@
 
 from datetime import date
 from decimal import Decimal
-from typing import Any
+from typing import Any, Generic, Literal, TypeVar
 
 import psycopg2.extras
 import psycopg2
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import APIRouter, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
@@ -1764,3 +1764,1207 @@ def pagamentos_outros_portes(
 @app.get("/")
 def read_root():
     return {"message": "API Compra Aberta está no ar! Acesse /docs para a documentação."}
+
+
+class CoberturaEstadual(BaseModel):
+    municipios_com_coleta: int
+    municipios_cadastrados: int
+    percentual_municipios_cobertos: float | None = None
+    coletas_consideradas: int
+    anos_orcamento: list[int]
+    janelas_referencia_pagamentos: list[str]
+    quantidade_pendencias: int
+
+
+LinhaAnalise = TypeVar("LinhaAnalise")
+
+
+class AnaliseEstadualResponse(BaseModel, Generic[LinhaAnalise]):
+    filtros: dict[str, Any]
+    cobertura: CoberturaEstadual
+    data: list[LinhaAnalise]
+    limit: int
+    offset: int
+    observacao: str
+
+
+class AnoEstadualItem(BaseModel):
+    ano_orcamento: int
+    total_pago: str
+    quantidade_pagamentos: int
+    municipios_com_coleta: int
+    quantidade_empresas_cnpj: int
+    variacao_absoluta: str | None = None
+    variacao_percentual: float | None = None
+
+
+class NaturezaEstadualItem(BaseModel):
+    codigo_natureza: str
+    nome_natureza: str | None = None
+    total_pago: str
+    quantidade_pagamentos: int
+    participacao_percentual: float | None = None
+
+
+class EvolucaoNaturezaEstadualItem(NaturezaEstadualItem):
+    ano_orcamento: int
+    variacao_absoluta: str | None = None
+    variacao_percentual: float | None = None
+
+
+class LocalizacaoFornecedorItem(BaseModel):
+    classificacao_localizacao: str
+    uf_empresa: str | None = None
+    total_pago: str
+    quantidade_pagamentos: int
+    quantidade_empresas: int
+    participacao_percentual: float | None = None
+
+
+class MunicipioRankingItem(BaseModel):
+    codigo_municipio: str
+    municipio: str | None = None
+    total_pago: str
+    quantidade_pagamentos: int
+    quantidade_empresas: int
+    valor_fornecedores_ce: str
+    quantidade_empresas_ce: int
+    valor_fornecedores_outras_ufs: str
+    quantidade_empresas_outras_ufs: int
+    valor_fornecedores_sem_uf: str
+    quantidade_empresas_sem_uf: int
+    valor_documentos_nao_cnpj: str
+    participacao_estadual_percentual: float | None = None
+
+
+class EvolucaoMunicipioItem(MunicipioRankingItem):
+    ano_orcamento: int
+    variacao_absoluta: str | None = None
+    variacao_percentual: float | None = None
+
+
+class FornecedorRankingItem(BaseModel):
+    cnpj: str
+    empresa: str | None = None
+    valor_pago: str
+    quantidade_pagamentos: int
+    quantidade_municipios: int
+    participacao_entre_empresas_percentual: float | None = None
+    participacao_acumulada_entre_empresas_percentual: float | None = None
+    posicao_por_valor: int
+
+
+class PagamentoMensalItem(BaseModel):
+    ano_pagamento: int
+    mes: int
+    periodo: str
+    total_pago: str
+    quantidade_pagamentos: int
+
+
+class OrgaoRankingItem(BaseModel):
+    codigo_municipio: str
+    ano_orcamento: int
+    codigo_orgao: str
+    nome_orgao: str | None = None
+    total_pago: str
+    quantidade_pagamentos: int
+
+
+class ResumoEstadualResponse(BaseModel):
+    filtros: dict[str, Any]
+    cobertura: CoberturaEstadual
+    total_pago: str
+    quantidade_pagamentos: int
+    quantidade_empresas_cnpj: int
+    quantidade_naturezas: int
+    concentracao_top_10_empresas_percentual: float | None = None
+    observacao: str
+
+
+estadual_router = APIRouter(
+    prefix="/api/v1/estadual",
+    tags=["API v1 - Análise estadual"],
+)
+
+_OBSERVACAO_ESTADUAL = (
+    "Valores são pagamentos (valor_nota_pagamento) de notas não estornadas, "
+    "somente nas sete naturezas apuradas e nas coletas concluídas mais recentes "
+    "por município e exercício orçamentário. O universo cobre apenas municípios "
+    "com coleta concluída; consulte cobertura e janelas de referência antes de "
+    "comparar anos. Naturezas são elementos de despesa. Valores permanecem "
+    "decimais como texto."
+)
+
+
+def _cte_coletas_estaduais(
+    ano: int | None,
+    ano_inicio: int | None,
+    ano_fim: int | None,
+    codigo_municipio: str | None,
+) -> tuple[str, tuple[Any, ...]]:
+    if ano is not None and (ano_inicio is not None or ano_fim is not None):
+        raise HTTPException(
+            status_code=400,
+            detail="Use ano ou ano_inicio/ano_fim, não os dois formatos juntos",
+        )
+    if ano_inicio is not None and ano_fim is not None and ano_inicio > ano_fim:
+        raise HTTPException(
+            status_code=400,
+            detail="ano_inicio não pode ser posterior a ano_fim",
+        )
+
+    filtros: list[str] = []
+    parametros: list[Any] = []
+    if ano is not None:
+        filtros.append("ano_orcamento = %s")
+        parametros.append(ano)
+    if ano_inicio is not None:
+        filtros.append("ano_orcamento >= %s")
+        parametros.append(ano_inicio)
+    if ano_fim is not None:
+        filtros.append("ano_orcamento <= %s")
+        parametros.append(ano_fim)
+    if codigo_municipio is not None:
+        filtros.append("codigo_municipio = %s")
+        parametros.append(codigo_municipio)
+
+    where = f"AND {' AND '.join(filtros)}" if filtros else ""
+    return (
+        f"""
+        WITH coletas_rankeadas AS (
+            SELECT c.*,
+                   LEFT(c.exercicio_orcamento, 4)::integer AS ano_orcamento,
+                   ROW_NUMBER() OVER (
+                       PARTITION BY c.codigo_municipio, c.exercicio_orcamento
+                       ORDER BY c.finalizado_em DESC NULLS LAST, c.id DESC
+                   ) AS posicao
+            FROM compra_livre.coleta_pagamentos c
+            WHERE c.status IN ('concluido', 'concluido_com_pendencias')
+              AND c.exercicio_orcamento ~ '^[0-9]{{4}}'
+        ),
+        coletas AS (
+            SELECT *
+            FROM coletas_rankeadas
+            WHERE posicao = 1 {where}
+        )
+        """,
+        tuple(parametros),
+    )
+
+
+def _cobertura_estadual(
+    cte: str, parametros: tuple[Any, ...], codigo_municipio: str | None
+) -> dict[str, Any]:
+    rows = _linhas(
+        cte
+        + """
+        SELECT COUNT(DISTINCT c.codigo_municipio)::integer AS municipios_com_coleta,
+               (
+                   SELECT COUNT(*)::integer
+                   FROM compra_livre.dim_municipio m
+                   WHERE m.uf = 'CE'
+                     AND (%s::text IS NULL OR m.codigo_municipio = %s)
+               ) AS municipios_cadastrados,
+               COUNT(*)::integer AS coletas_consideradas,
+               COALESCE(
+                   ARRAY_AGG(DISTINCT c.ano_orcamento ORDER BY c.ano_orcamento)
+                       FILTER (WHERE c.ano_orcamento IS NOT NULL),
+                   ARRAY[]::integer[]
+               ) AS anos_orcamento,
+               COALESCE(
+                   ARRAY_AGG(
+                       DISTINCT c.referencia_pagamentos_inicio || '-' ||
+                                c.referencia_pagamentos_fim
+                       ORDER BY c.referencia_pagamentos_inicio || '-' ||
+                                c.referencia_pagamentos_fim
+                   ) FILTER (
+                       WHERE c.referencia_pagamentos_inicio IS NOT NULL
+                         AND c.referencia_pagamentos_fim IS NOT NULL
+                   ),
+                   ARRAY[]::text[]
+               ) AS janelas_referencia_pagamentos,
+               COALESCE(SUM(c.quantidade_pendencias), 0)::integer
+                   AS quantidade_pendencias
+        FROM coletas c
+        """,
+        parametros + (codigo_municipio, codigo_municipio),
+    )
+    cobertura = rows[0]
+    total = cobertura["municipios_cadastrados"]
+    cobertura["percentual_municipios_cobertos"] = (
+        round(cobertura["municipios_com_coleta"] / total * 100, 2)
+        if total
+        else None
+    )
+    return cobertura
+
+
+def _filtros_resposta(
+    ano: int | None,
+    ano_inicio: int | None,
+    ano_fim: int | None,
+    codigo_municipio: str | None,
+    codigo_natureza: str | None = None,
+) -> dict[str, Any]:
+    return {
+        "ano_orcamento": ano,
+        "ano_inicio": ano_inicio,
+        "ano_fim": ano_fim,
+        "codigo_municipio_comprador": codigo_municipio,
+        "codigo_natureza": codigo_natureza,
+    }
+
+
+def _percentual(parte: Decimal, total: Decimal) -> float | None:
+    return round(float(parte / total * 100), 2) if total else None
+
+
+def _percentual_resposta(valor: str | Decimal | None) -> float | None:
+    return round(float(valor), 2) if valor is not None else None
+
+
+def _serializar_analise(
+    filtros: dict[str, Any],
+    cobertura: dict[str, Any],
+    rows: list[dict[str, Any]],
+    limit: int,
+    offset: int,
+    observacao: str = _OBSERVACAO_ESTADUAL,
+) -> dict[str, Any]:
+    return {
+        "filtros": filtros,
+        "cobertura": cobertura,
+        "data": rows,
+        "limit": limit,
+        "offset": offset,
+        "observacao": observacao,
+    }
+
+
+def _filtro_natureza(
+    alias: str, codigo_natureza: str | None, parametros: list[Any]
+) -> str:
+    if codigo_natureza is None:
+        return ""
+    parametros.append(codigo_natureza)
+    return f" AND {alias}.elemento_despesa = %s"
+
+
+@estadual_router.get(
+    "/resumo",
+    response_model=ResumoEstadualResponse,
+    summary="Resumo dos pagamentos estaduais",
+)
+def resumo_estadual(
+    ano: int | None = Query(default=None, ge=2000, le=2100),
+    ano_inicio: int | None = Query(default=None, ge=2000, le=2100),
+    ano_fim: int | None = Query(default=None, ge=2000, le=2100),
+    codigo_municipio: str | None = Query(default=None, min_length=3, max_length=3),
+    codigo_natureza: str | None = Query(default=None, min_length=2, max_length=2),
+) -> dict[str, Any]:
+    """Total pago, pagamentos, empresas identificadas e cobertura das coletas."""
+    cte, parametros = _cte_coletas_estaduais(
+        ano, ano_inicio, ano_fim, codigo_municipio
+    )
+    cobertura = _cobertura_estadual(cte, parametros, codigo_municipio)
+    parametros_resumo = list(parametros)
+    filtro_natureza = _filtro_natureza(
+        "s", codigo_natureza, parametros_resumo
+    )
+    parametros_empresas = list(parametros_resumo)
+    filtro_empresas = _filtro_natureza(
+        "f", codigo_natureza, parametros_empresas
+    )
+    rows = _linhas(
+        cte
+        + f""",
+        totais AS (
+            SELECT COALESCE(SUM(s.valor_pago), 0) AS total_pago,
+                   COALESCE(SUM(s.quantidade_pagamentos), 0)::bigint
+                       AS quantidade_pagamentos,
+                   COUNT(DISTINCT s.elemento_despesa)::integer
+                       AS quantidade_naturezas
+            FROM coletas c
+            LEFT JOIN compra_livre.resumo_pagamento_categoria s
+              ON s.coleta_id = c.id {filtro_natureza}
+        ),
+        empresas AS (
+            SELECT f.documento, SUM(f.valor_pago) AS valor_pago
+            FROM coletas c
+            JOIN compra_livre.resumo_pagamento_fornecedor f
+              ON f.coleta_id = c.id
+            WHERE f.tipo_documento = 'CNPJ'
+              AND f.documento <> '(sem documento)' {filtro_empresas}
+            GROUP BY f.documento
+        ),
+        empresas_rankeadas AS (
+            SELECT valor_pago,
+                   ROW_NUMBER() OVER (ORDER BY valor_pago DESC, documento) AS posicao
+            FROM empresas
+        )
+        SELECT t.total_pago::text AS total_pago,
+               t.quantidade_pagamentos,
+               (SELECT COUNT(*)::integer FROM empresas) AS quantidade_empresas_cnpj,
+               t.quantidade_naturezas,
+               (SELECT COALESCE(SUM(valor_pago), 0)
+                FROM empresas_rankeadas WHERE posicao <= 10)::text
+                   AS valor_top_10_empresas
+        FROM totais t
+        """,
+        tuple(parametros_empresas),
+    )
+    row = rows[0]
+    total_pago = Decimal(row["total_pago"])
+    return {
+        "filtros": _filtros_resposta(
+            ano, ano_inicio, ano_fim, codigo_municipio, codigo_natureza
+        ),
+        "cobertura": cobertura,
+        "total_pago": row["total_pago"],
+        "quantidade_pagamentos": row["quantidade_pagamentos"],
+        "quantidade_empresas_cnpj": row["quantidade_empresas_cnpj"],
+        "quantidade_naturezas": row["quantidade_naturezas"],
+        "concentracao_top_10_empresas_percentual": _percentual(
+            Decimal(row["valor_top_10_empresas"]), total_pago
+        ),
+        "observacao": _OBSERVACAO_ESTADUAL,
+    }
+
+
+@estadual_router.get(
+    "/anos",
+    response_model=AnaliseEstadualResponse[AnoEstadualItem],
+    summary="Pagamentos por exercício orçamentário",
+)
+def pagamentos_por_ano(
+    ano_inicio: int | None = Query(default=None, ge=2000, le=2100),
+    ano_fim: int | None = Query(default=None, ge=2000, le=2100),
+    codigo_municipio: str | None = Query(default=None, min_length=3, max_length=3),
+    codigo_natureza: str | None = Query(default=None, min_length=2, max_length=2),
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+) -> dict[str, Any]:
+    """Totais anuais, CNPJs fornecedores e variações absoluta/percentual."""
+    cte, parametros = _cte_coletas_estaduais(
+        None, ano_inicio, ano_fim, codigo_municipio
+    )
+    cobertura = _cobertura_estadual(cte, parametros, codigo_municipio)
+    parametros_totais = list(parametros)
+    filtro_totais = _filtro_natureza(
+        "s", codigo_natureza, parametros_totais
+    )
+    parametros_empresas = list(parametros_totais)
+    filtro_empresas = _filtro_natureza(
+        "f", codigo_natureza, parametros_empresas
+    )
+    rows = _linhas(
+        cte
+        + f""",
+        totais AS (
+            SELECT c.ano_orcamento,
+                   SUM(s.valor_pago) AS total_pago,
+                   SUM(s.quantidade_pagamentos)::bigint AS quantidade_pagamentos,
+                   COUNT(DISTINCT c.codigo_municipio)::integer
+                       AS municipios_com_coleta
+            FROM coletas c
+            JOIN compra_livre.resumo_pagamento_categoria s
+              ON s.coleta_id = c.id
+            WHERE TRUE {filtro_totais}
+            GROUP BY c.ano_orcamento
+        ),
+        empresas AS (
+            SELECT c.ano_orcamento, COUNT(DISTINCT f.documento)::integer
+                       AS quantidade_empresas_cnpj
+            FROM coletas c
+            JOIN compra_livre.resumo_pagamento_fornecedor f
+              ON f.coleta_id = c.id
+            WHERE f.tipo_documento = 'CNPJ'
+              AND f.documento <> '(sem documento)' {filtro_empresas}
+            GROUP BY c.ano_orcamento
+        ),
+        serie AS (
+            SELECT t.*, COALESCE(e.quantidade_empresas_cnpj, 0)
+                              AS quantidade_empresas_cnpj,
+                   LAG(t.ano_orcamento) OVER (ORDER BY t.ano_orcamento)
+                       AS ano_anterior,
+                   LAG(t.total_pago) OVER (ORDER BY t.ano_orcamento)
+                       AS total_ano_anterior
+            FROM totais t
+            LEFT JOIN empresas e USING (ano_orcamento)
+        )
+        SELECT ano_orcamento, total_pago::text AS total_pago,
+               quantidade_pagamentos, municipios_com_coleta,
+               quantidade_empresas_cnpj,
+               CASE WHEN ano_anterior = ano_orcamento - 1
+                    THEN (total_pago - total_ano_anterior)::text END
+                   AS variacao_absoluta,
+               CASE WHEN ano_anterior = ano_orcamento - 1
+                          AND total_ano_anterior <> 0
+                    THEN ROUND(
+                        (total_pago - total_ano_anterior) /
+                        total_ano_anterior * 100, 2
+                    ) END AS variacao_percentual
+        FROM serie
+        ORDER BY ano_orcamento
+        LIMIT %s OFFSET %s
+        """,
+        tuple(parametros_empresas) + (limit, offset),
+    )
+    for row in rows:
+        row["variacao_percentual"] = _percentual_resposta(
+            row["variacao_percentual"]
+        )
+    return _serializar_analise(
+        _filtros_resposta(
+            None, ano_inicio, ano_fim, codigo_municipio, codigo_natureza
+        ),
+        cobertura,
+        rows,
+        limit,
+        offset,
+    )
+
+
+@estadual_router.get(
+    "/naturezas",
+    response_model=AnaliseEstadualResponse[NaturezaEstadualItem],
+    summary="Pagamentos por natureza de despesa",
+)
+def pagamentos_por_natureza(
+    ano: int | None = Query(default=None, ge=2000, le=2100),
+    ano_inicio: int | None = Query(default=None, ge=2000, le=2100),
+    ano_fim: int | None = Query(default=None, ge=2000, le=2100),
+    codigo_municipio: str | None = Query(default=None, min_length=3, max_length=3),
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+) -> dict[str, Any]:
+    """Valor, participação no total filtrado e pagamentos por elemento."""
+    cte, parametros = _cte_coletas_estaduais(
+        ano, ano_inicio, ano_fim, codigo_municipio
+    )
+    cobertura = _cobertura_estadual(cte, parametros, codigo_municipio)
+    rows = _linhas(
+        cte
+        + """,
+        por_natureza AS (
+            SELECT s.elemento_despesa AS codigo_natureza,
+                   n.nome_natureza,
+                   SUM(s.valor_pago) AS total_pago,
+                   SUM(s.quantidade_pagamentos)::bigint AS quantidade_pagamentos
+            FROM coletas c
+            JOIN compra_livre.resumo_pagamento_categoria s
+              ON s.coleta_id = c.id
+            LEFT JOIN compra_livre.dim_natureza_despesa n
+              ON n.codigo_natureza = s.elemento_despesa
+            GROUP BY s.elemento_despesa, n.nome_natureza
+        )
+        SELECT codigo_natureza, nome_natureza,
+               total_pago::text AS total_pago, quantidade_pagamentos,
+               ROUND(total_pago / NULLIF(SUM(total_pago) OVER (), 0) * 100, 2)
+                   AS participacao_percentual
+        FROM por_natureza
+        ORDER BY total_pago DESC, codigo_natureza
+        LIMIT %s OFFSET %s
+        """,
+        parametros + (limit, offset),
+    )
+    for row in rows:
+        row["participacao_percentual"] = _percentual_resposta(
+            row["participacao_percentual"]
+        )
+    return _serializar_analise(
+        _filtros_resposta(ano, ano_inicio, ano_fim, codigo_municipio),
+        cobertura,
+        rows,
+        limit,
+        offset,
+        _OBSERVACAO_ESTADUAL
+        + " Naturezas sem nome no catálogo são retornadas com nome_natureza nulo.",
+    )
+
+
+@estadual_router.get(
+    "/naturezas/evolucao",
+    response_model=AnaliseEstadualResponse[EvolucaoNaturezaEstadualItem],
+    summary="Evolução anual dos pagamentos por natureza",
+)
+def evolucao_naturezas(
+    ano_inicio: int | None = Query(default=None, ge=2000, le=2100),
+    ano_fim: int | None = Query(default=None, ge=2000, le=2100),
+    codigo_municipio: str | None = Query(default=None, min_length=3, max_length=3),
+    codigo_natureza: str | None = Query(default=None, min_length=2, max_length=2),
+    limit: int = Query(default=250, ge=1, le=1000),
+    offset: int = Query(default=0, ge=0),
+) -> dict[str, Any]:
+    """Série anual por natureza, participação e variação contra o ano anterior."""
+    cte, parametros = _cte_coletas_estaduais(
+        None, ano_inicio, ano_fim, codigo_municipio
+    )
+    cobertura = _cobertura_estadual(cte, parametros, codigo_municipio)
+    filtro = _filtro_natureza("s", codigo_natureza, parametros_lista := list(parametros))
+    rows = _linhas(
+        cte
+        + f""",
+        por_natureza AS (
+            SELECT c.ano_orcamento, s.elemento_despesa AS codigo_natureza,
+                   n.nome_natureza, SUM(s.valor_pago) AS total_pago,
+                   SUM(s.quantidade_pagamentos)::bigint AS quantidade_pagamentos
+            FROM coletas c
+            JOIN compra_livre.resumo_pagamento_categoria s
+              ON s.coleta_id = c.id
+            LEFT JOIN compra_livre.dim_natureza_despesa n
+              ON n.codigo_natureza = s.elemento_despesa
+            WHERE TRUE {filtro}
+            GROUP BY c.ano_orcamento, s.elemento_despesa, n.nome_natureza
+        ),
+        serie AS (
+            SELECT p.*,
+                   LAG(p.ano_orcamento) OVER (
+                       PARTITION BY p.codigo_natureza ORDER BY p.ano_orcamento
+                   ) AS ano_anterior,
+                   LAG(p.total_pago) OVER (
+                       PARTITION BY p.codigo_natureza ORDER BY p.ano_orcamento
+                   ) AS total_ano_anterior
+            FROM por_natureza p
+        )
+        SELECT ano_orcamento, codigo_natureza, nome_natureza,
+               total_pago::text AS total_pago, quantidade_pagamentos,
+               ROUND(
+                   total_pago / NULLIF(SUM(total_pago) OVER (PARTITION BY ano_orcamento), 0) * 100,
+                   2
+               ) AS participacao_percentual,
+               CASE WHEN ano_anterior = ano_orcamento - 1
+                    THEN (total_pago - total_ano_anterior)::text END
+                   AS variacao_absoluta,
+               CASE WHEN ano_anterior = ano_orcamento - 1
+                          AND total_ano_anterior <> 0
+                    THEN ROUND(
+                        (total_pago - total_ano_anterior) /
+                        total_ano_anterior * 100, 2
+                    ) END AS variacao_percentual
+        FROM serie
+        ORDER BY ano_orcamento, total_pago DESC, codigo_natureza
+        LIMIT %s OFFSET %s
+        """,
+        tuple(parametros_lista) + (limit, offset),
+    )
+    for row in rows:
+        row["participacao_percentual"] = _percentual_resposta(
+            row["participacao_percentual"]
+        )
+        row["variacao_percentual"] = _percentual_resposta(
+            row["variacao_percentual"]
+        )
+    return _serializar_analise(
+        _filtros_resposta(
+            None, ano_inicio, ano_fim, codigo_municipio, codigo_natureza
+        ),
+        cobertura,
+        rows,
+        limit,
+        offset,
+    )
+
+
+@estadual_router.get(
+    "/fornecedores/localizacao",
+    response_model=AnaliseEstadualResponse[LocalizacaoFornecedorItem],
+    summary="Pagamentos por UF do fornecedor",
+)
+def pagamentos_por_localizacao_fornecedor(
+    ano: int | None = Query(default=None, ge=2000, le=2100),
+    ano_inicio: int | None = Query(default=None, ge=2000, le=2100),
+    ano_fim: int | None = Query(default=None, ge=2000, le=2100),
+    codigo_municipio: str | None = Query(default=None, min_length=3, max_length=3),
+    codigo_natureza: str | None = Query(default=None, min_length=2, max_length=2),
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+) -> dict[str, Any]:
+    """Distribui pagamentos por UF cadastral; desconhecidos ficam em categorias próprias."""
+    cte, parametros = _cte_coletas_estaduais(
+        ano, ano_inicio, ano_fim, codigo_municipio
+    )
+    cobertura = _cobertura_estadual(cte, parametros, codigo_municipio)
+    parametros_consulta = list(parametros)
+    filtro = _filtro_natureza(
+        "f", codigo_natureza, parametros_consulta
+    )
+    rows = _linhas(
+        cte
+        + f""",
+        por_localizacao AS (
+            SELECT CASE
+                       WHEN f.tipo_documento <> 'CNPJ' OR f.tipo_documento IS NULL
+                           THEN 'DOCUMENTO_NAO_CNPJ'
+                       WHEN NULLIF(BTRIM(e.uf_empresa), '') IS NULL
+                           THEN 'SEM_UF'
+                       WHEN UPPER(BTRIM(e.uf_empresa)) = 'CE' THEN 'CE'
+                       ELSE 'OUTRA_UF'
+                   END AS classificacao_localizacao,
+                   CASE
+                       WHEN f.tipo_documento = 'CNPJ'
+                           THEN NULLIF(UPPER(BTRIM(e.uf_empresa)), '')
+                       ELSE NULL
+                   END AS uf_empresa,
+                   SUM(f.valor_pago) AS total_pago,
+                   SUM(f.quantidade_pagamentos)::bigint AS quantidade_pagamentos,
+                   COUNT(DISTINCT CASE WHEN f.tipo_documento = 'CNPJ'
+                                       THEN f.documento END)::integer
+                       AS quantidade_empresas
+            FROM coletas c
+            JOIN compra_livre.resumo_pagamento_fornecedor f
+              ON f.coleta_id = c.id
+            LEFT JOIN compra_livre.dim_empresa e
+              ON f.tipo_documento = 'CNPJ' AND e.cnpj = f.documento
+            WHERE TRUE {filtro}
+            GROUP BY 1, 2
+        )
+        SELECT classificacao_localizacao, uf_empresa,
+               total_pago::text AS total_pago, quantidade_pagamentos,
+               quantidade_empresas,
+               ROUND(total_pago / NULLIF(SUM(total_pago) OVER (), 0) * 100, 2)
+                   AS participacao_percentual
+        FROM por_localizacao
+        ORDER BY total_pago DESC, classificacao_localizacao, uf_empresa
+        LIMIT %s OFFSET %s
+        """,
+        tuple(parametros_consulta) + (limit, offset),
+    )
+    for row in rows:
+        row["participacao_percentual"] = _percentual_resposta(
+            row["participacao_percentual"]
+        )
+    return _serializar_analise(
+        _filtros_resposta(
+            ano, ano_inicio, ano_fim, codigo_municipio, codigo_natureza
+        ),
+        cobertura,
+        rows,
+        limit,
+        offset,
+        _OBSERVACAO_ESTADUAL
+        + " UF da empresa vem do cadastro dim_empresa (endereço cadastral atual); "
+        "DOCUMENTO_NAO_CNPJ e SEM_UF são mantidos no denominador.",
+    )
+
+
+@estadual_router.get(
+    "/municipios",
+    response_model=AnaliseEstadualResponse[MunicipioRankingItem],
+    summary="Ranking de municípios compradores",
+)
+def ranking_municipios_estadual(
+    ano: int | None = Query(default=None, ge=2000, le=2100),
+    ano_inicio: int | None = Query(default=None, ge=2000, le=2100),
+    ano_fim: int | None = Query(default=None, ge=2000, le=2100),
+    codigo_natureza: str | None = Query(default=None, min_length=2, max_length=2),
+    ordenar_por: Literal[
+        "valor_pago", "quantidade_pagamentos", "quantidade_empresas",
+        "valor_fornecedores_ce", "valor_fornecedores_outras_ufs",
+    ] = "valor_pago",
+    ordem: Literal["asc", "desc"] = "desc",
+    limit: int = Query(default=50, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+) -> dict[str, Any]:
+    """Municípios compradores com total, participação e CNPJs fornecedores."""
+    cte, parametros = _cte_coletas_estaduais(
+        ano, ano_inicio, ano_fim, None
+    )
+    cobertura = _cobertura_estadual(cte, parametros, None)
+    parametros_totais = list(parametros)
+    filtro_totais = _filtro_natureza(
+        "s", codigo_natureza, parametros_totais
+    )
+    parametros_empresas = list(parametros_totais)
+    filtro_empresas = _filtro_natureza(
+        "f", codigo_natureza, parametros_empresas
+    )
+    parametros_localizacao = list(parametros_empresas)
+    filtro_localizacao = _filtro_natureza(
+        "f", codigo_natureza, parametros_localizacao
+    )
+    order_column = {
+        "valor_pago": "m.total_pago",
+        "quantidade_pagamentos": "m.quantidade_pagamentos",
+        "quantidade_empresas": "m.quantidade_empresas",
+        "valor_fornecedores_ce": "m.valor_fornecedores_ce",
+        "valor_fornecedores_outras_ufs": "m.valor_fornecedores_outras_ufs",
+    }[ordenar_por]
+    direction = "ASC" if ordem == "asc" else "DESC"
+    rows = _linhas(
+        cte
+        + f""",
+        totais_municipio AS (
+            SELECT c.codigo_municipio, SUM(s.valor_pago) AS total_pago,
+                   SUM(s.quantidade_pagamentos)::bigint AS quantidade_pagamentos
+            FROM coletas c
+            JOIN compra_livre.resumo_pagamento_categoria s
+              ON s.coleta_id = c.id
+            WHERE TRUE {filtro_totais}
+            GROUP BY c.codigo_municipio
+        ),
+        empresas_municipio AS (
+            SELECT c.codigo_municipio,
+                   COUNT(DISTINCT f.documento)::integer AS quantidade_empresas
+            FROM coletas c
+            JOIN compra_livre.resumo_pagamento_fornecedor f
+              ON f.coleta_id = c.id
+            WHERE f.tipo_documento = 'CNPJ'
+              AND f.documento <> '(sem documento)' {filtro_empresas}
+            GROUP BY c.codigo_municipio
+        ),
+        localizacao_municipio AS (
+            SELECT c.codigo_municipio,
+                   SUM(f.valor_pago) FILTER (
+                       WHERE f.tipo_documento = 'CNPJ'
+                         AND UPPER(BTRIM(e.uf_empresa)) = 'CE'
+                   ) AS valor_fornecedores_ce,
+                   COUNT(DISTINCT f.documento) FILTER (
+                       WHERE f.tipo_documento = 'CNPJ'
+                         AND UPPER(BTRIM(e.uf_empresa)) = 'CE'
+                   )::integer AS quantidade_empresas_ce,
+                   SUM(f.valor_pago) FILTER (
+                       WHERE f.tipo_documento = 'CNPJ'
+                         AND NULLIF(BTRIM(e.uf_empresa), '') IS NOT NULL
+                         AND UPPER(BTRIM(e.uf_empresa)) <> 'CE'
+                   ) AS valor_fornecedores_outras_ufs,
+                   COUNT(DISTINCT f.documento) FILTER (
+                       WHERE f.tipo_documento = 'CNPJ'
+                         AND NULLIF(BTRIM(e.uf_empresa), '') IS NOT NULL
+                         AND UPPER(BTRIM(e.uf_empresa)) <> 'CE'
+                   )::integer AS quantidade_empresas_outras_ufs,
+                   SUM(f.valor_pago) FILTER (
+                       WHERE f.tipo_documento = 'CNPJ'
+                         AND NULLIF(BTRIM(e.uf_empresa), '') IS NULL
+                   ) AS valor_fornecedores_sem_uf,
+                   COUNT(DISTINCT f.documento) FILTER (
+                       WHERE f.tipo_documento = 'CNPJ'
+                         AND NULLIF(BTRIM(e.uf_empresa), '') IS NULL
+                   )::integer AS quantidade_empresas_sem_uf,
+                   SUM(f.valor_pago) FILTER (
+                       WHERE f.tipo_documento IS DISTINCT FROM 'CNPJ'
+                   ) AS valor_documentos_nao_cnpj
+            FROM coletas c
+            JOIN compra_livre.resumo_pagamento_fornecedor f
+              ON f.coleta_id = c.id
+            LEFT JOIN compra_livre.dim_empresa e
+              ON f.tipo_documento = 'CNPJ' AND e.cnpj = f.documento
+            WHERE TRUE {filtro_localizacao}
+            GROUP BY c.codigo_municipio
+        ),
+        municipios AS (
+            SELECT t.codigo_municipio, d.nome AS municipio,
+                   t.total_pago, t.quantidade_pagamentos,
+                   COALESCE(e.quantidade_empresas, 0) AS quantidade_empresas,
+                   COALESCE(l.valor_fornecedores_ce, 0) AS valor_fornecedores_ce,
+                   COALESCE(l.quantidade_empresas_ce, 0) AS quantidade_empresas_ce,
+                   COALESCE(l.valor_fornecedores_outras_ufs, 0)
+                       AS valor_fornecedores_outras_ufs,
+                   COALESCE(l.quantidade_empresas_outras_ufs, 0)
+                       AS quantidade_empresas_outras_ufs,
+                   COALESCE(l.valor_fornecedores_sem_uf, 0)
+                       AS valor_fornecedores_sem_uf,
+                   COALESCE(l.quantidade_empresas_sem_uf, 0)
+                       AS quantidade_empresas_sem_uf,
+                   COALESCE(l.valor_documentos_nao_cnpj, 0)
+                       AS valor_documentos_nao_cnpj
+            FROM totais_municipio t
+            LEFT JOIN compra_livre.dim_municipio d
+              ON d.codigo_municipio = t.codigo_municipio
+            LEFT JOIN empresas_municipio e USING (codigo_municipio)
+            LEFT JOIN localizacao_municipio l USING (codigo_municipio)
+        )
+        SELECT m.codigo_municipio, m.municipio, m.total_pago::text AS total_pago,
+               m.quantidade_pagamentos, m.quantidade_empresas,
+               m.valor_fornecedores_ce::text AS valor_fornecedores_ce,
+               m.quantidade_empresas_ce,
+               m.valor_fornecedores_outras_ufs::text
+                   AS valor_fornecedores_outras_ufs,
+               m.quantidade_empresas_outras_ufs,
+               m.valor_fornecedores_sem_uf::text AS valor_fornecedores_sem_uf,
+               m.quantidade_empresas_sem_uf,
+               m.valor_documentos_nao_cnpj::text AS valor_documentos_nao_cnpj,
+               ROUND(m.total_pago / NULLIF(SUM(m.total_pago) OVER (), 0) * 100, 2)
+                   AS participacao_estadual_percentual
+        FROM municipios m
+        ORDER BY {order_column} {direction}, m.codigo_municipio
+        LIMIT %s OFFSET %s
+        """,
+        tuple(parametros_localizacao) + (limit, offset),
+    )
+    for row in rows:
+        row["participacao_estadual_percentual"] = _percentual_resposta(
+            row["participacao_estadual_percentual"]
+        )
+    return _serializar_analise(
+        _filtros_resposta(
+            ano, ano_inicio, ano_fim, None, codigo_natureza
+        ),
+        cobertura,
+        rows,
+        limit,
+        offset,
+    )
+
+
+@estadual_router.get(
+    "/municipios/evolucao",
+    response_model=AnaliseEstadualResponse[EvolucaoMunicipioItem],
+    summary="Evolução anual dos pagamentos por município",
+)
+def evolucao_municipios(
+    ano_inicio: int | None = Query(default=None, ge=2000, le=2100),
+    ano_fim: int | None = Query(default=None, ge=2000, le=2100),
+    codigo_municipio: str | None = Query(default=None, min_length=3, max_length=3),
+    codigo_natureza: str | None = Query(default=None, min_length=2, max_length=2),
+    limit: int = Query(default=250, ge=1, le=1000),
+    offset: int = Query(default=0, ge=0),
+) -> dict[str, Any]:
+    """Valores por município e exercício, participação anual e variação interanual."""
+    cte, parametros = _cte_coletas_estaduais(
+        None, ano_inicio, ano_fim, codigo_municipio
+    )
+    cobertura = _cobertura_estadual(cte, parametros, codigo_municipio)
+    parametros_totais = list(parametros)
+    filtro_totais = _filtro_natureza(
+        "s", codigo_natureza, parametros_totais
+    )
+    parametros_empresas = list(parametros_totais)
+    filtro_empresas = _filtro_natureza(
+        "f", codigo_natureza, parametros_empresas
+    )
+    rows = _linhas(
+        cte
+        + f""",
+        totais AS (
+            SELECT c.ano_orcamento, c.codigo_municipio,
+                   SUM(s.valor_pago) AS total_pago,
+                   SUM(s.quantidade_pagamentos)::bigint AS quantidade_pagamentos
+            FROM coletas c
+            JOIN compra_livre.resumo_pagamento_categoria s
+              ON s.coleta_id = c.id
+            WHERE TRUE {filtro_totais}
+            GROUP BY c.ano_orcamento, c.codigo_municipio
+        ),
+        empresas AS (
+            SELECT c.ano_orcamento, c.codigo_municipio,
+                   COUNT(DISTINCT f.documento)::integer AS quantidade_empresas
+            FROM coletas c
+            JOIN compra_livre.resumo_pagamento_fornecedor f
+              ON f.coleta_id = c.id
+            WHERE f.tipo_documento = 'CNPJ'
+              AND f.documento <> '(sem documento)' {filtro_empresas}
+            GROUP BY c.ano_orcamento, c.codigo_municipio
+        ),
+        serie AS (
+            SELECT t.*, d.nome AS municipio,
+                   COALESCE(e.quantidade_empresas, 0) AS quantidade_empresas
+            FROM totais t
+            LEFT JOIN compra_livre.dim_municipio d
+              ON d.codigo_municipio = t.codigo_municipio
+            LEFT JOIN empresas e
+              ON e.ano_orcamento = t.ano_orcamento
+             AND e.codigo_municipio = t.codigo_municipio
+        ),
+        evolucao AS (
+            SELECT s.*,
+                   LAG(s.ano_orcamento) OVER (
+                       PARTITION BY s.codigo_municipio ORDER BY s.ano_orcamento
+                   ) AS ano_anterior,
+                   LAG(s.total_pago) OVER (
+                       PARTITION BY s.codigo_municipio ORDER BY s.ano_orcamento
+                   ) AS total_ano_anterior
+            FROM serie s
+        )
+        SELECT ano_orcamento, codigo_municipio, municipio,
+               total_pago::text AS total_pago, quantidade_pagamentos,
+               quantidade_empresas,
+               ROUND(
+                   total_pago / NULLIF(SUM(total_pago) OVER (PARTITION BY ano_orcamento), 0) * 100,
+                   2
+               ) AS participacao_estadual_percentual,
+               CASE WHEN ano_anterior = ano_orcamento - 1
+                    THEN (total_pago - total_ano_anterior)::text END
+                   AS variacao_absoluta,
+               CASE WHEN ano_anterior = ano_orcamento - 1
+                          AND total_ano_anterior <> 0
+                    THEN ROUND(
+                        (total_pago - total_ano_anterior) /
+                        total_ano_anterior * 100, 2
+                    ) END AS variacao_percentual
+        FROM evolucao
+        ORDER BY ano_orcamento, total_pago DESC, codigo_municipio
+        LIMIT %s OFFSET %s
+        """,
+        tuple(parametros_empresas) + (limit, offset),
+    )
+    for row in rows:
+        row["participacao_estadual_percentual"] = _percentual_resposta(
+            row["participacao_estadual_percentual"]
+        )
+        row["variacao_percentual"] = _percentual_resposta(
+            row["variacao_percentual"]
+        )
+    return _serializar_analise(
+        _filtros_resposta(
+            None, ano_inicio, ano_fim, codigo_municipio, codigo_natureza
+        ),
+        cobertura,
+        rows,
+        limit,
+        offset,
+    )
+
+
+@estadual_router.get(
+    "/fornecedores",
+    response_model=AnaliseEstadualResponse[FornecedorRankingItem],
+    summary="Ranking de empresas fornecedoras",
+)
+def ranking_fornecedores_estadual(
+    ano: int | None = Query(default=None, ge=2000, le=2100),
+    ano_inicio: int | None = Query(default=None, ge=2000, le=2100),
+    ano_fim: int | None = Query(default=None, ge=2000, le=2100),
+    codigo_municipio: str | None = Query(default=None, min_length=3, max_length=3),
+    codigo_natureza: str | None = Query(default=None, min_length=2, max_length=2),
+    ordenar_por: Literal["valor_pago", "quantidade_pagamentos", "municipios"] = "valor_pago",
+    ordem: Literal["asc", "desc"] = "desc",
+    limit: int = Query(default=50, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+) -> dict[str, Any]:
+    """Ranking de CNPJs, com pagamentos, municípios atendidos e participação acumulada."""
+    cte, parametros_base = _cte_coletas_estaduais(
+        ano, ano_inicio, ano_fim, codigo_municipio
+    )
+    cobertura = _cobertura_estadual(cte, parametros_base, codigo_municipio)
+    parametros = list(parametros_base)
+    filtro = _filtro_natureza("f", codigo_natureza, parametros)
+    order_column = {
+        "valor_pago": "valor_pago",
+        "quantidade_pagamentos": "quantidade_pagamentos",
+        "municipios": "quantidade_municipios",
+    }[ordenar_por]
+    direction = "ASC" if ordem == "asc" else "DESC"
+    rows = _linhas(
+        cte
+        + f""",
+        empresas AS (
+            SELECT f.documento AS cnpj,
+                   COALESCE(MAX(e.razao_social), MAX(f.nome_negociante))
+                       AS empresa,
+                   SUM(f.valor_pago) AS valor_pago,
+                   SUM(f.quantidade_pagamentos)::bigint AS quantidade_pagamentos,
+                   COUNT(DISTINCT c.codigo_municipio)::integer
+                       AS quantidade_municipios
+            FROM coletas c
+            JOIN compra_livre.resumo_pagamento_fornecedor f
+              ON f.coleta_id = c.id
+            LEFT JOIN compra_livre.dim_empresa e ON e.cnpj = f.documento
+            WHERE f.tipo_documento = 'CNPJ'
+              AND f.documento <> '(sem documento)' {filtro}
+            GROUP BY f.documento
+        ),
+        classificadas AS (
+            SELECT empresas.*,
+                   SUM(valor_pago) OVER () AS total_estadual,
+                   SUM(valor_pago) OVER (
+                       ORDER BY valor_pago DESC, cnpj
+                       ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+                   ) AS acumulado,
+                   ROW_NUMBER() OVER (
+                       ORDER BY valor_pago DESC, cnpj
+                   ) AS posicao
+            FROM empresas
+        )
+        SELECT cnpj, empresa, valor_pago::text AS valor_pago,
+               quantidade_pagamentos, quantidade_municipios,
+               ROUND(valor_pago / NULLIF(total_estadual, 0) * 100, 2)
+                   AS participacao_entre_empresas_percentual,
+               ROUND(acumulado / NULLIF(total_estadual, 0) * 100, 2)
+                   AS participacao_acumulada_entre_empresas_percentual,
+               posicao AS posicao_por_valor
+        FROM classificadas
+        ORDER BY {order_column} {direction}, cnpj
+        LIMIT %s OFFSET %s
+        """,
+        tuple(parametros) + (limit, offset),
+    )
+    for row in rows:
+        row["participacao_entre_empresas_percentual"] = _percentual_resposta(
+            row["participacao_entre_empresas_percentual"]
+        )
+        row["participacao_acumulada_entre_empresas_percentual"] = (
+            _percentual_resposta(
+                row["participacao_acumulada_entre_empresas_percentual"]
+            )
+        )
+    return _serializar_analise(
+        _filtros_resposta(
+            ano, ano_inicio, ano_fim, codigo_municipio, codigo_natureza
+        ),
+        cobertura,
+        rows,
+        limit,
+        offset,
+        _OBSERVACAO_ESTADUAL
+        + " O ranking de empresas conta apenas documentos identificados como CNPJ.",
+    )
+
+
+def _cte_pagamentos_brutos() -> str:
+    return """
+        pagamentos_validos AS MATERIALIZED (
+            SELECT c.codigo_municipio, c.ano_orcamento, c.id AS coleta_id,
+                   p.data_nota_pagamento, p.valor_nota_pagamento,
+                   p.codigo_orgao, e.elemento_despesa,
+                   o.nome_orgao
+            FROM coletas c
+            JOIN compra_livre.fato_pagamento_despesa p
+              ON p.codigo_municipio = c.codigo_municipio
+             AND p.exercicio_orcamento = c.exercicio_orcamento
+            JOIN compra_livre.fato_empenho_despesa e
+              ON e.codigo_municipio = p.codigo_municipio
+             AND e.exercicio_orcamento = p.exercicio_orcamento
+             AND e.codigo_orgao = p.codigo_orgao
+             AND e.codigo_unidade_orcamentaria = p.codigo_unidade_orcamentaria
+             AND e.data_emissao_empenho = p.data_emissao_empenho
+             AND e.numero_empenho = p.numero_empenho
+            JOIN compra_livre.dim_orgao_tce o
+              ON o.codigo_municipio = p.codigo_municipio
+             AND o.exercicio_orcamento = p.exercicio_orcamento
+             AND o.codigo_orgao = p.codigo_orgao
+            WHERE p.estado_de_estornado = '0'
+              AND p.valor_nota_pagamento IS NOT NULL
+              AND p.data_nota_pagamento IS NOT NULL
+              AND p.codigo_orgao <> ALL(c.orgaos_excluidos)
+              AND e.elemento_despesa = ANY(%s)
+              AND p.data_nota_pagamento >=
+                  TO_DATE(c.referencia_pagamentos_inicio || '01', 'YYYYMMDD')
+              AND p.data_nota_pagamento <= (
+                  DATE_TRUNC(
+                      'month',
+                      TO_DATE(c.referencia_pagamentos_fim || '01', 'YYYYMMDD')
+                  ) + INTERVAL '1 month - 1 day'
+              )::date
+        )
+    """
+
+
+@estadual_router.get(
+    "/mensal",
+    response_model=AnaliseEstadualResponse[PagamentoMensalItem],
+    summary="Pagamentos por mês e ano",
+)
+def pagamentos_mensais(
+    ano: int | None = Query(
+        default=None,
+        ge=2000,
+        le=2100,
+        description="Exercício orçamentário da coleta; a série usa a data efetiva da nota.",
+    ),
+    ano_inicio: int | None = Query(default=None, ge=2000, le=2100),
+    ano_fim: int | None = Query(default=None, ge=2000, le=2100),
+    codigo_municipio: str | None = Query(default=None, min_length=3, max_length=3),
+    codigo_natureza: str | None = Query(default=None, min_length=2, max_length=2),
+    limit: int = Query(default=200, ge=1, le=1000),
+    offset: int = Query(default=0, ge=0),
+) -> dict[str, Any]:
+    """Agrupa notas válidas pelo ano/mês da data de pagamento."""
+    cte, parametros_base = _cte_coletas_estaduais(
+        ano, ano_inicio, ano_fim, codigo_municipio
+    )
+    cobertura = _cobertura_estadual(cte, parametros_base, codigo_municipio)
+    parametros = list(parametros_base) + [list(NATUREZAS_DESPESA)]
+    filtro = _filtro_natureza("p", codigo_natureza, parametros)
+    rows = _linhas(
+        cte
+        + ","
+        + _cte_pagamentos_brutos()
+        + f"""
+        ,mensal AS (
+            SELECT DATE_TRUNC('month', p.data_nota_pagamento)::date AS mes_inicio,
+                   SUM(p.valor_nota_pagamento) AS total_pago,
+                   COUNT(*)::bigint AS quantidade_pagamentos
+            FROM pagamentos_validos p
+            WHERE TRUE {filtro}
+            GROUP BY DATE_TRUNC('month', p.data_nota_pagamento)
+        )
+        SELECT EXTRACT(YEAR FROM p.mes_inicio)::integer AS ano_pagamento,
+               EXTRACT(MONTH FROM p.mes_inicio)::integer AS mes,
+               TO_CHAR(p.mes_inicio, 'YYYY-MM')
+                   AS periodo,
+               p.total_pago::text AS total_pago,
+               p.quantidade_pagamentos
+        FROM mensal p
+        ORDER BY p.mes_inicio
+        LIMIT %s OFFSET %s
+        """,
+        tuple(parametros) + (limit, offset),
+    )
+    return _serializar_analise(
+        _filtros_resposta(
+            ano, ano_inicio, ano_fim, codigo_municipio, codigo_natureza
+        ),
+        cobertura,
+        rows,
+        limit,
+        offset,
+        _OBSERVACAO_ESTADUAL
+        + " ano_orcamento filtra as coletas; ano_pagamento/mes derivam da data da nota.",
+    )
+
+
+@estadual_router.get(
+    "/orgaos",
+    response_model=AnaliseEstadualResponse[OrgaoRankingItem],
+    summary="Ranking de órgãos públicos",
+)
+def ranking_orgaos_estadual(
+    ano: int | None = Query(default=None, ge=2000, le=2100),
+    ano_inicio: int | None = Query(default=None, ge=2000, le=2100),
+    ano_fim: int | None = Query(default=None, ge=2000, le=2100),
+    codigo_municipio: str | None = Query(default=None, min_length=3, max_length=3),
+    codigo_natureza: str | None = Query(default=None, min_length=2, max_length=2),
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+) -> dict[str, Any]:
+    """Ranking por órgão identificado no empenho; órgãos excluídos pela coleta não entram."""
+    cte, parametros_base = _cte_coletas_estaduais(
+        ano, ano_inicio, ano_fim, codigo_municipio
+    )
+    cobertura = _cobertura_estadual(cte, parametros_base, codigo_municipio)
+    parametros = list(parametros_base) + [list(NATUREZAS_DESPESA)]
+    filtro = _filtro_natureza("p", codigo_natureza, parametros)
+    rows = _linhas(
+        cte
+        + ","
+        + _cte_pagamentos_brutos()
+        + f"""
+        SELECT p.codigo_municipio, p.ano_orcamento, p.codigo_orgao,
+               MAX(p.nome_orgao) AS nome_orgao,
+               SUM(p.valor_nota_pagamento)::text AS total_pago,
+               COUNT(*)::bigint AS quantidade_pagamentos
+        FROM pagamentos_validos p
+        WHERE TRUE {filtro}
+        GROUP BY p.codigo_municipio, p.ano_orcamento, p.codigo_orgao
+        ORDER BY SUM(p.valor_nota_pagamento) DESC,
+                 p.codigo_municipio, p.ano_orcamento, p.codigo_orgao
+        LIMIT %s OFFSET %s
+        """,
+        tuple(parametros) + (limit, offset),
+    )
+    return _serializar_analise(
+        _filtros_resposta(
+            ano, ano_inicio, ano_fim, codigo_municipio, codigo_natureza
+        ),
+        cobertura,
+        rows,
+        limit,
+        offset,
+        _OBSERVACAO_ESTADUAL
+        + " A dimensão dim_orgao_tce fornece a identificação disponível.",
+    )
+
+
+app.include_router(estadual_router)

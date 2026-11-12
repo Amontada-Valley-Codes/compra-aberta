@@ -1,5 +1,6 @@
 """Regras de classificação e elegibilidade de empresas para o Compra Livre."""
 
+import unicodedata
 from datetime import datetime, timedelta, timezone
 
 PORTES_ME_ACEITOS = ("me", "microempresa", "microempresa (me)")
@@ -7,15 +8,29 @@ PORTES_EPP_ACEITOS = ("epp", "empresa de pequeno porte", "empresa de pequeno por
 PORTES_DEMAIS_ACEITOS = ("demais",)
 
 
+def _normalizar_texto(valor: str | None) -> str:
+    if valor is None:
+        return ""
+    if not isinstance(valor, str):
+        valor = str(valor)
+    valor = unicodedata.normalize("NFKD", valor)
+    valor = "".join(
+        caractere
+        for caractere in valor
+        if not unicodedata.combining(caractere)
+    )
+    return " ".join(valor.strip().casefold().split())
+
+
 def classificar_porte(porte: str | None, opcao_mei: str | None) -> str:
     """Classifica somente valores explícitos da base Receita publicada pelo OpenCNPJ."""
-    valor = " ".join((porte or "").strip().casefold().split())
-    mei = (opcao_mei or "").strip().upper()
+    valor = _normalizar_texto(porte)
+    mei = _normalizar_texto(opcao_mei).upper()
 
     if valor in PORTES_ME_ACEITOS:
-        if mei == "S":
+        if mei in {"S", "SIM", "TRUE", "1"}:
             return "MEI"
-        if mei == "N":
+        if mei in {"N", "NAO", "FALSE", "0"}:
             return "ME"
         return "DESCONHECIDO"
     if valor in PORTES_EPP_ACEITOS:
@@ -25,12 +40,16 @@ def classificar_porte(porte: str | None, opcao_mei: str | None) -> str:
     return "DESCONHECIDO"
 
 
-def cnpj_numerico_valido(cnpj: str) -> bool:
+def cnpj_numerico_valido(cnpj: str | None) -> bool:
     """Valida formato e dígitos verificadores do CNPJ numérico atual."""
-    if len(cnpj) != 14 or not cnpj.isdigit() or len(set(cnpj)) == 1:
+    if not isinstance(cnpj, str):
         return False
 
-    numeros = [int(caractere) for caractere in cnpj]
+    cnpj_limpo = cnpj.strip()
+    if len(cnpj_limpo) != 14 or not cnpj_limpo.isdigit() or len(set(cnpj_limpo)) == 1:
+        return False
+
+    numeros = [int(caractere) for caractere in cnpj_limpo]
     for tamanho, pesos in (
         (12, (5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2)),
         (13, (6, 5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2)),

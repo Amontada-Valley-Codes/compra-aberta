@@ -501,6 +501,43 @@ GET /analytics/pagamentos/fornecedores    (seção 15)
 GET /analytics/pagamentos/outros-portes   (EPP e DEMAIS)
 ```
 
+#### API estadual versionada
+
+As análises estaduais de pagamentos estão agrupadas em `/api/v1/estadual` e
+documentadas no Swagger (`/docs`):
+
+| Endpoint | Conteúdo |
+|---|---|
+| `GET /api/v1/estadual/resumo` | Total pago, pagamentos, empresas identificadas, naturezas e participação das 10 maiores empresas. |
+| `GET /api/v1/estadual/anos` | Total e pagamentos por exercício, fornecedores CNPJ e variações anual absoluta/percentual. |
+| `GET /api/v1/estadual/naturezas` | Total, participação e pagamentos por elemento de despesa. |
+| `GET /api/v1/estadual/naturezas/evolucao` | Série anual por elemento, participação e variação contra o exercício anterior. |
+| `GET /api/v1/estadual/fornecedores/localizacao` | Valores por UF cadastral e categorias para localização/documento não identificados. |
+| `GET /api/v1/estadual/municipios` | Ranking de municípios compradores, participação estadual e valores/quantidades pagos a CNPJs do CE, de outras UFs ou sem UF cadastrada. |
+| `GET /api/v1/estadual/municipios/evolucao` | Série por município e exercício, com participação e variação anual. |
+| `GET /api/v1/estadual/fornecedores` | Ranking de empresas CNPJ, pagamentos, municípios atendidos e participação acumulada entre os CNPJs. |
+| `GET /api/v1/estadual/mensal` | Série por mês/ano efetivo da nota de pagamento. |
+| `GET /api/v1/estadual/orgaos` | Ranking de órgãos identificados no empenho. |
+
+Filtros compartilhados quando aplicáveis: `ano` (exercício orçamentário exato)
+ou `ano_inicio`/`ano_fim`, `codigo_municipio` (município comprador TCE-CE) e
+`codigo_natureza` (elemento de despesa de dois dígitos). Listagens aceitam
+`limit`/`offset`; os rankings de municípios e empresas também aceitam
+`ordenar_por`/`ordem`. A rota mensal filtra coletas pelo exercício, mas agrupa
+pela data efetiva da nota, que pode cair em outro ano civil.
+
+Todos os valores usam `valor_nota_pagamento` de notas não estornadas, somente
+nas sete naturezas e excluindo órgãos definidos pela coleta. Dotações,
+empenhos e valores vencidos não são somados como pagamentos. As respostas
+informam municípios cobertos, coletas, exercícios, janelas de referência e
+pendências. A API escolhe a coleta concluída mais recente por município e
+exercício; portanto, percentuais e comparações refletem somente o universo
+selecionado, e anos com janelas diferentes não são necessariamente comparáveis.
+Localização da empresa vem de `dim_empresa` (cadastro atual), não do endereço
+histórico na data do pagamento. UF desconhecida e documentos que não são CNPJ
+permanecem explícitos nos denominadores de localização; a contagem de empresas
+é de CNPJs identificados.
+
 O número da licitação pode conter "/" (ex.: `2111.01/2024 PE`). Codifique-o
 na URL (`2111.01%2F2024%20PE`); as rotas de itens e dotações usam
 `{numero_licitacao:path}` para aceitá-lo.
