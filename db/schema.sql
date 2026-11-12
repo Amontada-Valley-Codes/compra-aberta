@@ -444,6 +444,11 @@ CREATE TABLE IF NOT EXISTS fato_pagamento_despesa (
                  codigo_unidade_orcamentaria, data_emissao_empenho, numero_empenho,
                  numero_sub_empenho, numero_nota_pagamento)
 );
+CREATE INDEX IF NOT EXISTS idx_pagamento_data_nota_validos
+    ON fato_pagamento_despesa (data_nota_pagamento, codigo_municipio, exercicio_orcamento)
+    WHERE estado_de_estornado = '0'
+      AND valor_nota_pagamento IS NOT NULL
+      AND data_nota_pagamento IS NOT NULL;
 
 -- Classificação cadastral: um resultado por CNPJ completo + fonte + referência
 -- da base (passo 9). referencia_base_cadastral = 'NAO_INFORMADA' quando a

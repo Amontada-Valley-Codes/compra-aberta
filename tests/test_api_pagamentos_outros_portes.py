@@ -3,117 +3,69 @@ from decimal import Decimal
 
 import pytest
 from fastapi import HTTPException
+from fastapi.testclient import TestClient
 
 from src import api
 from src.transform.naturezas import NATUREZAS_DESPESA
 
 
-def test_pagamentos_outros_portes_sem_datas_usa_resumos_persistidos(monkeypatch):
+def _linha(
+    mes: int,
+    categoria: str,
+    valor: str,
+    quantidade: int,
+) -> dict:
+    return {
+        "codigo_municipio": "004",
+        "codigo_ibge": "2300200",
+        "municipio": "ACARAU",
+        "categoria_porte": categoria,
+        "periodo": f"2025-{mes:02d}",
+        "ano": 2025,
+        "mes": mes,
+        "quantidade_pagamentos": quantidade,
+        "total_valor": valor,
+    }
+
+
+def test_pagamentos_outros_portes_consulta_ano_e_municipio_com_12_meses(monkeypatch):
     consultas = []
-    monkeypatch.setattr(api, "_linhas", lambda sql, params: consultas.append((sql, params)) or [
-        {
-            "codigo_municipio": "004",
-            "codigo_ibge": "2300200",
-            "municipio": "ACARAU",
-            "categoria_porte": "EPP",
-            "periodo": None,
-            "ano": None,
-            "mes": None,
-            "quantidade_pagamentos": 3,
-            "total_valor": "110.3734",
+    linhas = [
+        _linha(mes, categoria, "0.0000", 0)
+        for mes in range(1, 13)
+        for categoria in ("EPP", "DEMAIS")
+    ]
+    linhas[0] = _linha(1, "EPP", "100.1234", 2)
+    linhas[1] = _linha(1, "DEMAIS", "50.0000", 1)
+    linhas[-2] = _linha(12, "EPP", "10.2500", 1)
+    linhas[-1] = _linha(12, "DEMAIS", "39.6266", 1)
+    monkeypatch.setattr(
+        api,
+        "_linhas",
+        lambda sql, params: consultas.append((sql, params)) or linhas,
+    )
+    monkeypatch.setattr(
+        api,
+        "_coleta_pagamentos",
+        lambda codigo_municipio, ano, coleta_id: {
+            "coleta_id": 82,
+            "codigo_municipio": codigo_municipio,
         },
-        {
-            "codigo_municipio": "004",
-            "codigo_ibge": "2300200",
-            "municipio": "ACARAU",
-            "categoria_porte": "DEMAIS",
-            "periodo": None,
-            "ano": None,
-            "mes": None,
-            "quantidade_pagamentos": 1,
-            "total_valor": "50.0000",
-        },
-        {
-            "codigo_municipio": "005",
-            "codigo_ibge": "2300309",
-            "municipio": "ACOPIARA",
-            "categoria_porte": "DEMAIS",
-            "periodo": None,
-            "ano": None,
-            "mes": None,
-            "quantidade_pagamentos": 1,
-            "total_valor": "39.6266",
-        },
-    ])
+    )
 
     resultado = api.pagamentos_outros_portes(
-        codigo_municipio=None,
-        data_inicio=None,
-        data_fim=None,
+        codigo_municipio="004",
+        ano=2025,
         categoria_porte=None,
     )
 
     sql, parametros = consultas[0]
-    assert "DISTINCT ON (codigo_municipio, exercicio_orcamento)" in sql
-    assert "JOIN compra_livre.resumo_pagamento_fornecedor" in sql
-    assert "SUM(f.quantidade_pagamentos)" in sql
-    assert "SUM(f.valor_pago)" in sql
-    assert "JOIN compra_livre.fato_pagamento_despesa" not in sql
-    assert parametros == ()
-
-    assert resultado["resumo"] == [
-        {
-            "categoria_porte": "EPP",
-            "total_valor": "110.3734",
-            "quantidade_pagamentos": 3,
-            "percentual_valor": 55.19,
-        },
-        {
-            "categoria_porte": "DEMAIS",
-            "total_valor": "89.6266",
-            "quantidade_pagamentos": 2,
-            "percentual_valor": 44.81,
-        },
-    ]
-    assert resultado["total_valor"] == "200.0000"
-    assert resultado["quantidade_pagamentos"] == 5
-    assert resultado["municipios"][0]["valores"] == {
-        "EPP": "110.3734",
-        "DEMAIS": "50.0000",
-    }
-    assert resultado["municipios"][0]["quantidade_pagamentos"] == 4
-    assert resultado["evolucao_temporal"] == []
-    assert resultado["filtros"]["categoria_porte"] is None
-    assert "evolução_temporal fica vazia" in resultado["observacao"]
-    for resumo in resultado["resumo"]:
-        categoria = resumo["categoria_porte"]
-        assert sum(
-            (Decimal(municipio["valores"][categoria]) for municipio in resultado["municipios"]),
-            Decimal("0"),
-        ) == Decimal(resumo["total_valor"])
-        assert sum(
-            municipio["quantidade_pagamentos_por_porte"][categoria]
-            for municipio in resultado["municipios"]
-        ) == resumo["quantidade_pagamentos"]
-
-
-def test_pagamentos_outros_portes_aplica_filtros_de_municipio_periodo_e_porte(monkeypatch):
-    consultas = []
-    monkeypatch.setattr(api, "_linhas", lambda sql, params: consultas.append((sql, params)) or [])
-
-    api.pagamentos_outros_portes(
-        codigo_municipio="004",
-        data_inicio=date(2025, 1, 1),
-        data_fim=date(2025, 12, 31),
-        categoria_porte="EPP",
-    )
-
-    sql, parametros = consultas[0]
+    assert "pagamentos_filtrados AS MATERIALIZED" in sql
     assert "p.codigo_municipio = %s" in sql
     assert "p.data_nota_pagamento >= %s" in sql
     assert "p.data_nota_pagamento <= %s" in sql
-    assert "cl.porte_codigo = %s" in sql
-    assert "JOIN compra_livre.fato_pagamento_despesa" in sql
+    assert "JOIN compra_livre.coleta_pagamentos c" in sql
+    assert "c.id = %s" in sql
     assert "JOIN compra_livre.fato_empenho_despesa" in sql
     assert "JOIN compra_livre.dim_orgao_tce" in sql
     assert "JOIN compra_livre.cadastro_porte_fornecedor" in sql
@@ -121,78 +73,106 @@ def test_pagamentos_outros_portes_aplica_filtros_de_municipio_periodo_e_porte(mo
     assert "cl.referencia_base_cadastral = c.referencia_base_cadastral" in sql
     assert "p.estado_de_estornado = '0'" in sql
     assert "p.codigo_orgao <> ALL(c.orgaos_excluidos)" in sql
+    assert "generate_series(" in sql
+    assert "VALUES ('EPP'::text), ('DEMAIS'::text)" in sql
     assert parametros == (
-        list(NATUREZAS_DESPESA),
         "004",
         date(2025, 1, 1),
         date(2025, 12, 31),
-        "03",
+        82,
+        list(NATUREZAS_DESPESA),
+        date(2025, 1, 1),
+        date(2025, 12, 1),
+        "004",
     )
 
+    assert resultado["filtros"] == {
+        "codigo_municipio": "004",
+        "ano": 2025,
+        "categoria_porte": None,
+    }
+    assert resultado["periodo"] == {
+        "inicio": "2025-01-01",
+        "fim": "2025-12-31",
+    }
+    assert resultado["total_valor"] == "200.0000"
+    assert resultado["quantidade_pagamentos"] == 5
+    assert len(resultado["evolucao_temporal"]) == 24
+    assert resultado["evolucao_temporal"][0] == {
+        "periodo": "2025-01",
+        "ano": 2025,
+        "mes": 1,
+        "categoria_porte": "EPP",
+        "total_valor": "100.1234",
+        "quantidade_pagamentos": 2,
+    }
+    assert resultado["evolucao_temporal"][1]["categoria_porte"] == "DEMAIS"
+    assert resultado["evolucao_temporal"][2] == {
+        "periodo": "2025-02",
+        "ano": 2025,
+        "mes": 2,
+        "categoria_porte": "EPP",
+        "total_valor": "0.0000",
+        "quantidade_pagamentos": 0,
+    }
+    assert resultado["evolucao_temporal"][-1] == {
+        "periodo": "2025-12",
+        "ano": 2025,
+        "mes": 12,
+        "categoria_porte": "DEMAIS",
+        "total_valor": "39.6266",
+        "quantidade_pagamentos": 1,
+    }
+    assert resultado["municipios"][0]["codigo_municipio"] == "004"
+    assert resultado["municipios"][0]["valores"] == {
+        "EPP": "110.3734",
+        "DEMAIS": "89.6266",
+    }
+    for resumo in resultado["resumo"]:
+        categoria = resumo["categoria_porte"]
+        assert sum(
+            (
+                Decimal(linha["total_valor"])
+                for linha in resultado["evolucao_temporal"]
+                if linha["categoria_porte"] == categoria
+            ),
+            Decimal("0"),
+        ) == Decimal(resumo["total_valor"])
 
-def test_pagamentos_outros_portes_sem_datas_filtra_resumo_por_municipio_e_porte(monkeypatch):
+
+def test_pagamentos_outros_portes_filtra_por_porte(monkeypatch):
     consultas = []
     monkeypatch.setattr(api, "_linhas", lambda sql, params: consultas.append((sql, params)) or [])
+    monkeypatch.setattr(
+        api,
+        "_coleta_pagamentos",
+        lambda *_: {"coleta_id": 82},
+    )
 
     api.pagamentos_outros_portes(
         codigo_municipio="004",
-        data_inicio=None,
-        data_fim=None,
-        categoria_porte="DEMAIS",
+        ano=2025,
+        categoria_porte="EPP",
     )
 
-    sql, parametros = consultas[0]
-    assert "JOIN compra_livre.resumo_pagamento_fornecedor" in sql
-    assert "c.codigo_municipio = %s" in sql
-    assert "f.categoria_porte = %s" in sql
-    assert parametros == ("004", "DEMAIS")
+    assert "cl.porte_codigo = %s" in consultas[0][0]
+    assert consultas[0][1][5] == "03"
 
 
 @pytest.mark.parametrize(
-    "kwargs, mensagem",
-    [
-        (
-            {
-                "codigo_municipio": None,
-                "data_inicio": None,
-                "data_fim": None,
-                "categoria_porte": "ME",
-            },
-            "categoria_porte deve ser EPP ou DEMAIS",
-        ),
-        (
-            {
-                "codigo_municipio": None,
-                "data_inicio": date(2025, 12, 31),
-                "data_fim": date(2025, 1, 1),
-                "categoria_porte": None,
-            },
-            "data_inicio não pode ser posterior a data_fim",
-        ),
-    ],
+    "query",
+    ["", "?codigo_municipio=004", "?ano=2025"],
 )
-def test_pagamentos_outros_portes_rejeita_filtros_invalidos(monkeypatch, kwargs, mensagem):
+def test_pagamentos_outros_portes_exige_municipio_e_ano(query):
+    resposta = TestClient(api.app).get(
+        f"/analytics/pagamentos/outros-portes{query}"
+    )
+    assert resposta.status_code == 422
+
+
+def test_pagamentos_outros_portes_rejeita_porte_me(monkeypatch):
     monkeypatch.setattr(api, "_linhas", lambda *_: pytest.fail("não deve consultar o banco"))
     with pytest.raises(HTTPException) as erro:
-        api.pagamentos_outros_portes(**kwargs)
+        api.pagamentos_outros_portes("004", 2025, "ME")
     assert erro.value.status_code == 400
-    assert erro.value.detail == mensagem
-
-
-def test_pagamentos_outros_portes_retorna_zeros_sem_registros(monkeypatch):
-    monkeypatch.setattr(api, "_linhas", lambda *_: [])
-
-    resultado = api.pagamentos_outros_portes(
-        codigo_municipio=None,
-        data_inicio=None,
-        data_fim=None,
-        categoria_porte=None,
-    )
-
-    assert [linha["total_valor"] for linha in resultado["resumo"]] == [
-        "0.0000",
-        "0.0000",
-    ]
-    assert resultado["total_valor"] == "0.0000"
-    assert resultado["municipios"] == []
-    assert resultado["evolucao_temporal"] == []
+    assert erro.value.detail == "categoria_porte deve ser EPP ou DEMAIS"
