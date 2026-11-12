@@ -1308,6 +1308,7 @@ class FornecedoresPagamentoResponse(Paginacao):
 
 class ResumoOutrosPortes(BaseModel):
     categoria_porte: str
+    porte_codigo: str
     total_valor: str
     quantidade_pagamentos: int
     percentual_valor: float | None = None
@@ -1327,6 +1328,7 @@ class EvolucaoOutrosPortes(BaseModel):
     ano: int | None = None
     mes: int | None = None
     categoria_porte: str
+    porte_codigo: str
     total_valor: str
     quantidade_pagamentos: int
 
@@ -1527,12 +1529,19 @@ def pagamentos_outros_portes(
     categoria_porte: str | None = Query(default=None, max_length=10),
 ) -> dict[str, Any]:
     """Agrega por ano completo os pagamentos classificados como EPP ou DEMAIS."""
-    categorias = ("EPP", "DEMAIS")
-    if categoria_porte is not None and categoria_porte not in categorias:
+    categorias_por_codigo = {"03": "EPP", "05": "DEMAIS"}
+    codigos_por_categoria = {valor: chave for chave, valor in categorias_por_codigo.items()}
+    if categoria_porte is not None:
+        categoria_porte = categorias_por_codigo.get(
+            categoria_porte,
+            categoria_porte,
+        )
+    if categoria_porte is not None and categoria_porte not in codigos_por_categoria:
         raise HTTPException(
             status_code=400,
-            detail="categoria_porte deve ser EPP ou DEMAIS",
+            detail="categoria_porte deve ser EPP, DEMAIS, 03 ou 05",
         )
+    categorias = tuple(categorias_por_codigo.values())
 
     coleta = _coleta_pagamentos(codigo_municipio, ano, None)
     data_inicio = date(ano, 1, 1)
@@ -1553,7 +1562,7 @@ def pagamentos_outros_portes(
     ]
     if categoria_porte is not None:
         filtros.append("cl.porte_codigo = %s")
-        parametros.append("03" if categoria_porte == "EPP" else "05")
+        parametros.append(codigos_por_categoria[categoria_porte])
     parametros.extend((data_inicio, date(ano, 12, 1), codigo_municipio))
 
     rows = _linhas(
@@ -1674,6 +1683,7 @@ def pagamentos_outros_portes(
     for categoria, item in por_categoria.items():
         resumo_response.append({
             "categoria_porte": categoria,
+            "porte_codigo": codigos_por_categoria[categoria],
             "total_valor": format(item["valor"], "f"),
             "quantidade_pagamentos": item["quantidade"],
             "percentual_valor": (
@@ -1702,6 +1712,7 @@ def pagamentos_outros_portes(
             "ano": item["ano"],
             "mes": item["mes"],
             "categoria_porte": categoria,
+            "porte_codigo": codigos_por_categoria[categoria],
             "total_valor": format(item["valor"], "f"),
             "quantidade_pagamentos": item["quantidade"],
         }
@@ -1719,6 +1730,10 @@ def pagamentos_outros_portes(
             "codigo_municipio": codigo_municipio,
             "ano": ano,
             "categoria_porte": categoria_porte,
+            "porte_codigo": (
+                codigos_por_categoria[categoria_porte]
+                if categoria_porte is not None else None
+            ),
         },
         "periodo": {
             "inicio": data_inicio.isoformat(),

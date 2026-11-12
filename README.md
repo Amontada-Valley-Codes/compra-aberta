@@ -735,7 +735,7 @@ Consulta anual independente das rotas ME. Município e ano são obrigatórios:
 |---|---|---|
 | `codigo_municipio` | código TCE-CE de 3 dígitos (obrigatório) | Limita a consulta ao município; a resposta inclui também o código IBGE quando cadastrado. |
 | `ano` | `YYYY` (obrigatório, de 2000 a 2100) | Consulta o ano civil completo, de 1º de janeiro a 31 de dezembro, agrupado por mês. |
-| `categoria_porte` | `EPP` ou `DEMAIS` (opcional) | Limita os valores a um porte; sem o filtro, retorna ambos. |
+| `categoria_porte` | `EPP`, `DEMAIS`, `03` ou `05` (opcional) | Aceita o nome ou o código oficial (`03` = EPP; `05` = DEMAIS). Sem o filtro, retorna ambos. |
 
 Exemplo:
 
@@ -750,12 +750,13 @@ O resultado sempre cobre o ano completo e contém 24 itens em `evolucao_temporal
   "filtros": {
     "codigo_municipio": "004",
     "ano": 2025,
-    "categoria_porte": null
+    "categoria_porte": null,
+    "porte_codigo": null
   },
   "periodo": {"inicio": "2025-01-01", "fim": "2025-12-31"},
   "resumo": [
-    {"categoria_porte": "EPP", "total_valor": "1000.0000", "quantidade_pagamentos": 8, "percentual_valor": 62.5},
-    {"categoria_porte": "DEMAIS", "total_valor": "600.0000", "quantidade_pagamentos": 3, "percentual_valor": 37.5}
+    {"categoria_porte": "EPP", "porte_codigo": "03", "total_valor": "1000.0000", "quantidade_pagamentos": 8, "percentual_valor": 62.5},
+    {"categoria_porte": "DEMAIS", "porte_codigo": "05", "total_valor": "600.0000", "quantidade_pagamentos": 3, "percentual_valor": 37.5}
   ],
   "municipios": [
     {
@@ -768,8 +769,8 @@ O resultado sempre cobre o ano completo e contém 24 itens em `evolucao_temporal
     }
   ],
   "evolucao_temporal": [
-    {"periodo": "2025-01", "ano": 2025, "mes": 1, "categoria_porte": "EPP", "total_valor": "400.0000", "quantidade_pagamentos": 3},
-    {"periodo": "2025-01", "ano": 2025, "mes": 1, "categoria_porte": "DEMAIS", "total_valor": "200.0000", "quantidade_pagamentos": 1},
+    {"periodo": "2025-01", "ano": 2025, "mes": 1, "categoria_porte": "EPP", "porte_codigo": "03", "total_valor": "400.0000", "quantidade_pagamentos": 3},
+    {"periodo": "2025-01", "ano": 2025, "mes": 1, "categoria_porte": "DEMAIS", "porte_codigo": "05", "total_valor": "200.0000", "quantidade_pagamentos": 1},
     "... 22 itens restantes (inclui meses sem pagamentos com total zero) ..."
   ],
   "total_valor": "1600.0000",

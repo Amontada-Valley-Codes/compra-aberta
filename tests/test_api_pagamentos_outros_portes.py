@@ -20,6 +20,7 @@ def _linha(
         "codigo_ibge": "2300200",
         "municipio": "ACARAU",
         "categoria_porte": categoria,
+        "porte_codigo": "03" if categoria == "EPP" else "05",
         "periodo": f"2025-{mes:02d}",
         "ano": 2025,
         "mes": mes,
@@ -90,6 +91,7 @@ def test_pagamentos_outros_portes_consulta_ano_e_municipio_com_12_meses(monkeypa
         "codigo_municipio": "004",
         "ano": 2025,
         "categoria_porte": None,
+        "porte_codigo": None,
     }
     assert resultado["periodo"] == {
         "inicio": "2025-01-01",
@@ -103,6 +105,7 @@ def test_pagamentos_outros_portes_consulta_ano_e_municipio_com_12_meses(monkeypa
         "ano": 2025,
         "mes": 1,
         "categoria_porte": "EPP",
+        "porte_codigo": "03",
         "total_valor": "100.1234",
         "quantidade_pagamentos": 2,
     }
@@ -112,6 +115,7 @@ def test_pagamentos_outros_portes_consulta_ano_e_municipio_com_12_meses(monkeypa
         "ano": 2025,
         "mes": 2,
         "categoria_porte": "EPP",
+        "porte_codigo": "03",
         "total_valor": "0.0000",
         "quantidade_pagamentos": 0,
     }
@@ -120,6 +124,7 @@ def test_pagamentos_outros_portes_consulta_ano_e_municipio_com_12_meses(monkeypa
         "ano": 2025,
         "mes": 12,
         "categoria_porte": "DEMAIS",
+        "porte_codigo": "05",
         "total_valor": "39.6266",
         "quantidade_pagamentos": 1,
     }
@@ -140,7 +145,11 @@ def test_pagamentos_outros_portes_consulta_ano_e_municipio_com_12_meses(monkeypa
         ) == Decimal(resumo["total_valor"])
 
 
-def test_pagamentos_outros_portes_filtra_por_porte(monkeypatch):
+@pytest.mark.parametrize(
+    "filtro, codigo",
+    [("EPP", "03"), ("03", "03"), ("DEMAIS", "05"), ("05", "05")],
+)
+def test_pagamentos_outros_portes_filtra_por_porte(monkeypatch, filtro, codigo):
     consultas = []
     monkeypatch.setattr(api, "_linhas", lambda sql, params: consultas.append((sql, params)) or [])
     monkeypatch.setattr(
@@ -152,11 +161,38 @@ def test_pagamentos_outros_portes_filtra_por_porte(monkeypatch):
     api.pagamentos_outros_portes(
         codigo_municipio="004",
         ano=2025,
-        categoria_porte="EPP",
+        categoria_porte=filtro,
     )
 
     assert "cl.porte_codigo = %s" in consultas[0][0]
-    assert consultas[0][1][5] == "03"
+    assert consultas[0][1][5] == codigo
+
+
+@pytest.mark.parametrize(
+    "codigo, categoria",
+    [("03", "EPP"), ("05", "DEMAIS")],
+)
+def test_endpoint_aceita_codigo_numerico_de_porte(monkeypatch, codigo, categoria):
+    monkeypatch.setattr(api, "_linhas", lambda *_: [])
+    monkeypatch.setattr(
+        api,
+        "_coleta_pagamentos",
+        lambda *_: {"coleta_id": 82},
+    )
+
+    resposta = TestClient(api.app).get(
+        "/analytics/pagamentos/outros-portes",
+        params={
+            "codigo_municipio": "004",
+            "ano": 2025,
+            "categoria_porte": codigo,
+        },
+    )
+
+    assert resposta.status_code == 200
+    filtros = resposta.json()["filtros"]
+    assert filtros["categoria_porte"] == categoria
+    assert filtros["porte_codigo"] == codigo
 
 
 @pytest.mark.parametrize(
@@ -175,4 +211,4 @@ def test_pagamentos_outros_portes_rejeita_porte_me(monkeypatch):
     with pytest.raises(HTTPException) as erro:
         api.pagamentos_outros_portes("004", 2025, "ME")
     assert erro.value.status_code == 400
-    assert erro.value.detail == "categoria_porte deve ser EPP ou DEMAIS"
+    assert erro.value.detail == "categoria_porte deve ser EPP, DEMAIS, 03 ou 05"
