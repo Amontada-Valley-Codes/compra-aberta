@@ -17,6 +17,11 @@ def _cobertura():
     }
 
 
+def _skip_filter_validation(monkeypatch):
+    monkeypatch.setattr(api, "_validar_municipio_estadual", lambda _: None)
+    monkeypatch.setattr(api, "_validar_natureza_estadual", lambda _: None)
+
+
 def test_rotas_estaduais_estao_documentadas_no_openapi():
     resposta = TestClient(api.app).get("/openapi.json")
 
@@ -54,6 +59,7 @@ def test_rotas_estaduais_estao_documentadas_no_openapi():
 
 
 def test_resumo_estadual_expõe_cobertura_e_concentracao(monkeypatch):
+    _skip_filter_validation(monkeypatch)
     consultas = []
 
     def linhas(sql, parametros):
@@ -87,6 +93,7 @@ def test_resumo_estadual_expõe_cobertura_e_concentracao(monkeypatch):
 
 
 def test_anos_expõe_variacoes_calculadas_no_banco(monkeypatch):
+    _skip_filter_validation(monkeypatch)
     consultas = []
 
     def linhas(sql, parametros):
@@ -130,6 +137,7 @@ def test_anos_expõe_variacoes_calculadas_no_banco(monkeypatch):
 
 
 def test_mensal_usa_notas_nao_estornadas_e_natureza_do_empenho(monkeypatch):
+    _skip_filter_validation(monkeypatch)
     consultas = []
 
     def linhas(sql, parametros):
@@ -209,6 +217,82 @@ def test_evolucao_municipal_nao_exige_campos_de_localizacao(monkeypatch):
     assert resposta.json()["data"][0]["codigo_municipio"] == "004"
 
 
+def test_evolucao_natureza_usa_total_anual_sem_filtro_de_natureza(monkeypatch):
+    _skip_filter_validation(monkeypatch)
+    consultas = []
+
+    def linhas(sql, parametros):
+        consultas.append((sql, parametros))
+        if "janelas_referencia_pagamentos" in sql:
+            return [_cobertura()]
+        return [{
+            "ano_orcamento": 2025,
+            "codigo_natureza": "30",
+            "nome_natureza": "MATERIAL DE CONSUMO",
+            "total_pago": "25.0000",
+            "quantidade_pagamentos": 1,
+            "participacao_percentual": 25.0,
+            "variacao_absoluta": None,
+            "variacao_percentual": None,
+        }]
+
+    monkeypatch.setattr(api, "_linhas", linhas)
+    resposta = TestClient(api.app).get(
+        "/api/v1/estadual/naturezas/evolucao",
+        params={"ano_inicio": 2025, "ano_fim": 2025, "codigo_natureza": "30"},
+    )
+
+    assert resposta.status_code == 200
+    assert resposta.json()["data"][0]["participacao_percentual"] == 25.0
+    sql = consultas[1][0]
+    assert "totais_anuais AS" in sql
+    assert "JOIN totais_anuais t USING (ano_orcamento)" in sql
+    assert "total_pago / NULLIF(total_anual, 0)" in sql
+    assert "WHERE TRUE  AND s.elemento_despesa = %s" in sql
+
+
+def test_evolucao_municipal_preserva_denominador_estadual_com_filtro(monkeypatch):
+    _skip_filter_validation(monkeypatch)
+    consultas = []
+
+    def linhas(sql, parametros):
+        consultas.append((sql, parametros))
+        if "janelas_referencia_pagamentos" in sql:
+            return [_cobertura()]
+        return [{
+            "ano_orcamento": 2025,
+            "codigo_municipio": "004",
+            "municipio": "ACARAU",
+            "total_pago": "25.0000",
+            "quantidade_pagamentos": 1,
+            "quantidade_empresas": 1,
+            "participacao_estadual_percentual": 0.25,
+            "variacao_absoluta": None,
+            "variacao_percentual": None,
+        }]
+
+    monkeypatch.setattr(api, "_linhas", linhas)
+    resposta = TestClient(api.app).get(
+        "/api/v1/estadual/municipios/evolucao",
+        params={
+            "ano_inicio": 2025,
+            "ano_fim": 2025,
+            "codigo_municipio": "004",
+            "codigo_natureza": "30",
+        },
+    )
+
+    assert resposta.status_code == 200
+    assert resposta.json()["data"][0]["participacao_estadual_percentual"] == 0.25
+    sql, parametros = consultas[1]
+    assert "WHERE posicao = 1" in sql
+    assert "WHERE (%s::text IS NULL OR codigo_municipio = %s)" in sql
+    assert sql.index("WHERE (%s::text IS NULL OR codigo_municipio = %s)") > sql.index(
+        "FROM evolucao"
+    )
+    assert parametros == (2025, 2025, "30", "30", "004", "004", 250, 0)
+
+
 def test_rejeita_filtros_de_ano_conflitantes_sem_consultar_banco(monkeypatch):
     monkeypatch.setattr(
         api,
@@ -223,3 +307,44 @@ def test_rejeita_filtros_de_ano_conflitantes_sem_consultar_banco(monkeypatch):
 
     assert resposta.status_code == 400
     assert "Use ano ou ano_inicio/ano_fim" in resposta.json()["detail"]
+
+
+def test_rejeita_natureza_fora_do_universo_apurado(monkeypatch):
+    monkeypatch.setattr(
+        api,
+        "_linhas",
+        lambda *_: (_ for _ in ()).throw(AssertionError("não deve consultar")),
+    )
+
+    resposta = TestClient(api.app).get(
+        "/api/v1/estadual/mensal",
+        params={"ano": 2025, "codigo_natureza": "99"},
+    )
+
+    assert resposta.status_code == 400
+    assert resposta.json()["detail"] == (
+        "codigo_natureza não está entre as naturezas apuradas"
+    )
+
+
+def test_rejeita_municipio_inexistente_no_filtro(monkeypatch):
+    monkeypatch.setattr(api, "_linhas", lambda *_: [])
+
+    resposta = TestClient(api.app).get(
+        "/api/v1/estadual/resumo",
+        params={"ano": 2025, "codigo_municipio": "999"},
+    )
+
+    assert resposta.status_code == 400
+    assert resposta.json()["detail"] == "codigo_municipio não cadastrado no Ceará"
+
+
+def test_rejeita_paginacao_invalida_e_metodos_nao_suportados():
+    client = TestClient(api.app)
+    paginacao = client.get(
+        "/api/v1/estadual/municipios", params={"limit": 0}
+    )
+    metodo = client.post("/api/v1/estadual/municipios")
+
+    assert paginacao.status_code == 422
+    assert metodo.status_code == 405

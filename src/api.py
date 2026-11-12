@@ -364,6 +364,32 @@ def _validar_codigo_natureza(codigo_natureza: str | None) -> None:
         raise HTTPException(status_code=400, detail="codigo_natureza não cadastrado")
 
 
+def _validar_municipio_estadual(codigo_municipio: str | None) -> None:
+    if codigo_municipio and not _linhas(
+        """
+        SELECT codigo_municipio
+        FROM compra_livre.dim_municipio
+        WHERE codigo_municipio = %s AND uf = 'CE'
+        """,
+        (codigo_municipio,),
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="codigo_municipio não cadastrado no Ceará",
+        )
+
+
+def _validar_natureza_estadual(codigo_natureza: str | None) -> None:
+    if codigo_natureza is None:
+        return
+    if codigo_natureza not in NATUREZAS_DESPESA:
+        raise HTTPException(
+            status_code=400,
+            detail="codigo_natureza não está entre as naturezas apuradas",
+        )
+    _validar_codigo_natureza(codigo_natureza)
+
+
 @app.get("/health", tags=["sistema"])
 def health() -> dict[str, str]:
     try:
@@ -2070,6 +2096,8 @@ def resumo_estadual(
     codigo_natureza: str | None = Query(default=None, min_length=2, max_length=2),
 ) -> dict[str, Any]:
     """Total pago, pagamentos, empresas identificadas e cobertura das coletas."""
+    _validar_municipio_estadual(codigo_municipio)
+    _validar_natureza_estadual(codigo_natureza)
     cte, parametros = _cte_coletas_estaduais(
         ano, ano_inicio, ano_fim, codigo_municipio
     )
@@ -2152,6 +2180,8 @@ def pagamentos_por_ano(
     offset: int = Query(default=0, ge=0),
 ) -> dict[str, Any]:
     """Totais anuais, CNPJs fornecedores e variações absoluta/percentual."""
+    _validar_municipio_estadual(codigo_municipio)
+    _validar_natureza_estadual(codigo_natureza)
     cte, parametros = _cte_coletas_estaduais(
         None, ano_inicio, ano_fim, codigo_municipio
     )
@@ -2246,6 +2276,7 @@ def pagamentos_por_natureza(
     offset: int = Query(default=0, ge=0),
 ) -> dict[str, Any]:
     """Valor, participação no total filtrado e pagamentos por elemento."""
+    _validar_municipio_estadual(codigo_municipio)
     cte, parametros = _cte_coletas_estaduais(
         ano, ano_inicio, ano_fim, codigo_municipio
     )
@@ -2304,6 +2335,8 @@ def evolucao_naturezas(
     offset: int = Query(default=0, ge=0),
 ) -> dict[str, Any]:
     """Série anual por natureza, participação e variação contra o ano anterior."""
+    _validar_municipio_estadual(codigo_municipio)
+    _validar_natureza_estadual(codigo_natureza)
     cte, parametros = _cte_coletas_estaduais(
         None, ano_inicio, ano_fim, codigo_municipio
     )
@@ -2324,8 +2357,15 @@ def evolucao_naturezas(
             WHERE TRUE {filtro}
             GROUP BY c.ano_orcamento, s.elemento_despesa, n.nome_natureza
         ),
+        totais_anuais AS (
+            SELECT c.ano_orcamento, SUM(s.valor_pago) AS total_anual
+            FROM coletas c
+            JOIN compra_livre.resumo_pagamento_categoria s
+              ON s.coleta_id = c.id
+            GROUP BY c.ano_orcamento
+        ),
         serie AS (
-            SELECT p.*,
+            SELECT p.*, t.total_anual,
                    LAG(p.ano_orcamento) OVER (
                        PARTITION BY p.codigo_natureza ORDER BY p.ano_orcamento
                    ) AS ano_anterior,
@@ -2333,11 +2373,12 @@ def evolucao_naturezas(
                        PARTITION BY p.codigo_natureza ORDER BY p.ano_orcamento
                    ) AS total_ano_anterior
             FROM por_natureza p
+            JOIN totais_anuais t USING (ano_orcamento)
         )
         SELECT ano_orcamento, codigo_natureza, nome_natureza,
                total_pago::text AS total_pago, quantidade_pagamentos,
                ROUND(
-                   total_pago / NULLIF(SUM(total_pago) OVER (PARTITION BY ano_orcamento), 0) * 100,
+                   total_pago / NULLIF(total_anual, 0) * 100,
                    2
                ) AS participacao_percentual,
                CASE WHEN ano_anterior = ano_orcamento - 1
@@ -2388,6 +2429,8 @@ def pagamentos_por_localizacao_fornecedor(
     offset: int = Query(default=0, ge=0),
 ) -> dict[str, Any]:
     """Distribui pagamentos por UF cadastral; desconhecidos ficam em categorias próprias."""
+    _validar_municipio_estadual(codigo_municipio)
+    _validar_natureza_estadual(codigo_natureza)
     cte, parametros = _cte_coletas_estaduais(
         ano, ano_inicio, ano_fim, codigo_municipio
     )
@@ -2474,6 +2517,7 @@ def ranking_municipios_estadual(
     offset: int = Query(default=0, ge=0),
 ) -> dict[str, Any]:
     """Municípios compradores com total, participação e CNPJs fornecedores."""
+    _validar_natureza_estadual(codigo_natureza)
     cte, parametros = _cte_coletas_estaduais(
         ano, ano_inicio, ano_fim, None
     )
@@ -2630,10 +2674,17 @@ def evolucao_municipios(
     offset: int = Query(default=0, ge=0),
 ) -> dict[str, Any]:
     """Valores por município e exercício, participação anual e variação interanual."""
+    _validar_municipio_estadual(codigo_municipio)
+    _validar_natureza_estadual(codigo_natureza)
     cte, parametros = _cte_coletas_estaduais(
+        None, ano_inicio, ano_fim, None
+    )
+    cte_cobertura, parametros_cobertura = _cte_coletas_estaduais(
         None, ano_inicio, ano_fim, codigo_municipio
     )
-    cobertura = _cobertura_estadual(cte, parametros, codigo_municipio)
+    cobertura = _cobertura_estadual(
+        cte_cobertura, parametros_cobertura, codigo_municipio
+    )
     parametros_totais = list(parametros)
     filtro_totais = _filtro_natureza(
         "s", codigo_natureza, parametros_totais
@@ -2702,10 +2753,12 @@ def evolucao_municipios(
                         total_ano_anterior * 100, 2
                     ) END AS variacao_percentual
         FROM evolucao
+        WHERE (%s::text IS NULL OR codigo_municipio = %s)
         ORDER BY ano_orcamento, total_pago DESC, codigo_municipio
         LIMIT %s OFFSET %s
         """,
-        tuple(parametros_empresas) + (limit, offset),
+        tuple(parametros_empresas)
+        + (codigo_municipio, codigo_municipio, limit, offset),
     )
     for row in rows:
         row["participacao_estadual_percentual"] = _percentual_resposta(
@@ -2742,6 +2795,8 @@ def ranking_fornecedores_estadual(
     offset: int = Query(default=0, ge=0),
 ) -> dict[str, Any]:
     """Ranking de CNPJs, com pagamentos, municípios atendidos e participação acumulada."""
+    _validar_municipio_estadual(codigo_municipio)
+    _validar_natureza_estadual(codigo_natureza)
     cte, parametros_base = _cte_coletas_estaduais(
         ano, ano_inicio, ano_fim, codigo_municipio
     )
@@ -2879,6 +2934,8 @@ def pagamentos_mensais(
     offset: int = Query(default=0, ge=0),
 ) -> dict[str, Any]:
     """Agrupa notas válidas pelo ano/mês da data de pagamento."""
+    _validar_municipio_estadual(codigo_municipio)
+    _validar_natureza_estadual(codigo_natureza)
     cte, parametros_base = _cte_coletas_estaduais(
         ano, ano_inicio, ano_fim, codigo_municipio
     )
@@ -2938,6 +2995,8 @@ def ranking_orgaos_estadual(
     offset: int = Query(default=0, ge=0),
 ) -> dict[str, Any]:
     """Ranking por órgão identificado no empenho; órgãos excluídos pela coleta não entram."""
+    _validar_municipio_estadual(codigo_municipio)
+    _validar_natureza_estadual(codigo_natureza)
     cte, parametros_base = _cte_coletas_estaduais(
         ano, ano_inicio, ano_fim, codigo_municipio
     )

@@ -525,6 +525,13 @@ ou `ano_inicio`/`ano_fim`, `codigo_municipio` (município comprador TCE-CE) e
 `limit`/`offset`; os rankings de municípios e empresas também aceitam
 `ordenar_por`/`ordem`. A rota mensal filtra coletas pelo exercício, mas agrupa
 pela data efetiva da nota, que pode cair em outro ano civil.
+Filtros de município devem identificar município comprador cadastrado no Ceará;
+`codigo_natureza` deve ser um dos sete elementos apurados. Códigos desconhecidos
+respondem HTTP 400. Na evolução por natureza, a participação usa como
+denominador o total do exercício no universo filtrado por município/período,
+sem aplicar `codigo_natureza` ao denominador. Na evolução por município, a
+participação usa o total estadual do exercício após o filtro de natureza;
+`codigo_municipio` limita apenas as linhas retornadas.
 
 Todos os valores usam `valor_nota_pagamento` de notas não estornadas, somente
 nas sete naturezas e excluindo órgãos definidos pela coleta. Dotações,
